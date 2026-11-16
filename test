@@ -1,0 +1,3741 @@
+=== SOLVER SOURCE ===
+
+
+"""Vertex animation -> existing KineFX rig + greedy helper joints. v1.0
+Core is embedded in the installer, not a separately required installation file.
+Column matrices internally; transpose at the Houdini boundary.
+"""
+import os
+import json
+import uuid
+import hashlib
+import numpy as np
+from scipy.optimize import least_squares
+from scipy.spatial.transform import Rotation
+from scipy.sparse import csr_matrix, eye, vstack
+
+VERSION = '1.0.1'
+CACHE = {}
+SOLVE_KEYS = ('start', 'end', 'restframe', 'placement', 'addbones', 'radius',
+              'share', 'placementframes', 'fitpoints', 'iterations', 'tolerance',
+              'restreg', 'temporal', 'roottranslation', 'helpertranslation', 'repairunweighted')
+
+
+def order_of(parents):
+    order, active = [], set()
+    def visit(j):
+        if j in active:
+            raise ValueError('Skeleton contains a cycle.')
+        if j in order:
+            return
+        active.add(j)
+        p = int(parents[j])
+        if p >= 0:
+            visit(p)
+        active.remove(j)
+        order.append(j)
+    for j in range(len(parents)):
+        visit(j)
+    return order
+
+
+def local_rest(B, parents):
+    return np.stack([B[j] if p < 0 else np.linalg.inv(B[p]) @ B[j]
+                     for j, p in enumerate(parents)])
+
+
+def forward(q, B, parents):
+    L = local_rest(B, parents)
+    L[:, :3, :3] = L[:, :3, :3] @ Rotation.from_rotvec(q[:, :3]).as_matrix()
+    L[:, :3, 3] += q[:, 3:]
+    G = np.empty_like(L)
+    for j in order_of(parents):
+        p = parents[j]
+        G[j] = L[j] if p < 0 else G[p] @ L[j]
+    return G
+
+
+def skin(P, W, B, G):
+    D = G @ np.linalg.inv(B)
+    out = np.zeros_like(P)
+    for j in range(len(B)):
+        ix = np.flatnonzero(W[:, j] > 0)
+        out[ix] += W[ix, j, None] * (P[ix] @ D[j, :3, :3].T + D[j, :3, 3])
+    return out
+
+
+def active_channels(parents, original, roottranslation, helpertranslation):
+    mask = np.zeros((len(parents), 6), bool)
+    mask[:, :3] = True
+    if roottranslation:
+        mask[np.array(parents) < 0, 3:] = True
+    if helpertranslation:
+        mask[original:, 3:] = True
+    return mask
+
+
+def fit_clip(P, targets, W, B, parents, original, cfg, initial=None, tick=lambda x: None):
+    """Sparse finite differences; all vertices influence diagnostics, subset drives fit."""
+    n, J = len(P), len(B)
+    count = min(n, int(cfg['fitpoints'])) if cfg['fitpoints'] else n
+    ids = np.unique(np.linspace(0, n-1, count, dtype=int))
+    # Include each influence's strongest vertex so small helpers cannot disappear.
+    ids = np.unique(np.r_[ids, np.argmax(W, axis=0)])
+    p, w = P[ids], W[ids]
+    mask = active_channels(parents, original, cfg['roottranslation'], cfg['helpertranslation'])
+    deps = w > 0
+    for j in reversed(order_of(parents)):
+        if parents[j] >= 0:
+            deps[:, parents[j]] |= deps[:, j]
+    structure = np.repeat(np.repeat(deps, 3, axis=0), 6, axis=1)[:, mask.ravel()]
+    S = csr_matrix(structure)
+    nr = int(mask.sum())
+    # Normalize data term by vertices; parameter priors by active channels.
+    reg = float(cfg['restreg']); temporal = float(cfg['temporal'])
+    if reg > 0:
+        S = vstack([S, eye(nr)], format='csr')
+    if temporal > 0:
+        S = vstack([S, eye(nr)], format='csr')
+    qs, errs, statuses = [], [], []
+    prev = np.zeros((J, 6))
+    for f, target in enumerate(targets):
+        seed = prev.copy() if initial is None else initial[f].copy()
+        prior = prev[mask].copy()
+        def residual(x):
+            tick(None)
+            q = np.zeros((J, 6)); q[mask] = x
+            pred = skin(p, w, B, forward(q, B, parents))
+            rows = [(pred - target[ids]).ravel() / np.sqrt(len(ids))]
+            if reg > 0:
+                rows.append(np.sqrt(reg / nr) * x)
+            if temporal > 0:
+                rows.append(np.sqrt(temporal / nr) * (x - prior))
+            return np.concatenate(rows)
+        result = least_squares(residual, seed[mask], jac_sparsity=S,
+                               max_nfev=int(cfg['iterations']),
+                               ftol=cfg['tolerance'], xtol=cfg['tolerance'],
+                               gtol=cfg['tolerance'], x_scale=1.0)
+        prev = np.zeros((J, 6)); prev[mask] = result.x
+        qs.append(prev.copy())
+        errs.append(np.linalg.norm(skin(P, W, B, forward(prev, B, parents)) - target, axis=1))
+        statuses.append(int(result.status))
+        tick((f+1) / len(targets))
+    return np.array(qs), np.array(errs), np.array(statuses)
+
+
+def add_helper(P, W, B, parents, original, errors, selected, cfg):
+    """Split ONLY the donor's remaining weight; identity helper preserves old skinning."""
+    d = np.full(len(P), np.inf)
+    centers = P[selected] if selected else B[:original, :3, 3]
+    for c in centers:
+        d = np.minimum(d, np.linalg.norm(P-c, axis=1))
+    residual = np.mean(errors**2, axis=0)
+    if int(cfg['placement']) == 0 and residual.max() > 1e-20:
+        score = residual.copy()
+    else:
+        score = d.copy()
+    eligible = np.max(W[:, :original], axis=1) > 1e-10
+    eligible[selected] = False
+    score[~eligible] = -np.inf
+    if not np.any(eligible):
+        raise ValueError('No eligible vertices remain for the requested helper count.')
+    seed = int(np.argmax(score))
+    donor = int(np.argmax(W[seed, :original]))
+    radius = float(cfg['radius'])
+    dist = np.linalg.norm(P-P[seed], axis=1) / radius
+    # Compact smooth kernel; exactly zero outside radius.
+    kernel = np.maximum(1-dist, 0)**2 * (1+2*np.minimum(dist, 1))
+    newweight = W[:, donor] * float(cfg['share']) * kernel
+    W = np.column_stack([W.copy(), newweight])
+    W[:, donor] -= newweight
+    H = B[donor].copy(); H[:3, 3] = P[seed]
+    B = np.concatenate([B, H[None]])
+    parents = np.r_[parents, donor]
+    return W, B, parents, seed, donor
+
+
+def positions(g):
+    p = np.asarray(g.pointFloatAttribValues('P'), float).reshape(-1, 3)
+    if not np.isfinite(p).all():
+        raise ValueError('Non-finite point positions.')
+    return p
+
+
+def topology(g):
+    return tuple((str(p.type()), tuple(v.point().number() for v in p.vertices())) for p in g.prims())
+
+
+def read_rig(g):
+    if g.findPointAttrib('name') is None or g.findPointAttrib('transform') is None:
+        raise ValueError('Input 2 must be a KineFX rest skeleton with name and transform.')
+    names = list(g.pointStringAttribValues('name'))
+    if not names or len(set(names)) != len(names) or any(not s for s in names):
+        raise ValueError('Joint names must be unique and nonempty.')
+    B = np.repeat(np.eye(4)[None], len(names), axis=0)
+    B[:, :3, :3] = np.array(g.pointFloatAttribValues('transform')).reshape(-1, 3, 3).transpose(0, 2, 1)
+    B[:, :3, 3] = positions(g)
+    if not np.isfinite(B).all() or not np.allclose(B[:, :3, :3].transpose(0, 2, 1) @ B[:, :3, :3], np.eye(3), atol=1e-4) or np.any(np.linalg.det(B[:, :3, :3]) < 0):
+        raise ValueError('V1 requires rigid rest transforms: remove scale, shear and reflection from the skeleton.')
+    parents = np.full(len(names), -1, int)
+    for prim in g.prims():
+        ids = [v.point().number() for v in prim.vertices()]
+        if prim.isClosed():
+            raise ValueError('Skeleton connections must be open parent-to-child polygon lines.')
+        for p, j in zip(ids[:-1], ids[1:]):
+            if parents[j] not in (-1, p):
+                raise ValueError('A joint has more than one parent.')
+            parents[j] = p
+    order_of(parents)
+    return names, B, parents
+
+
+def unpack_capture(g):
+    import hou
+    out = hou.Geometry(g)
+    if out.findPointAttrib('boneCapture') is not None:
+        verb = hou.sopNodeTypeCategory().nodeVerb('captureattribunpack')
+        result = hou.Geometry()
+        out.incrementAllDataIds(); verb.execute(result, [out]); out = result
+    return out
+
+
+def fill_missing_weights(P, W):
+    """Copy nearest originally weighted vertex; do not propagate from repaired points."""
+    from scipy.spatial import cKDTree
+    missing = np.flatnonzero(W.sum(axis=1) <= 0)
+    donors = np.flatnonzero(W.sum(axis=1) > 0)
+    if not len(donors):
+        raise ValueError('All rest vertices are unweighted. Supply valid captured geometry first.')
+    result = W.copy()
+    if not len(missing):
+        return result, missing, np.empty(0, dtype=int), np.empty(0)
+    distance, nearest = cKDTree(P[donors]).query(P[missing], k=1)
+    source = donors[np.asarray(nearest, dtype=int)]
+    result[missing] = W[source]
+    return result, missing, source, np.asarray(distance)
+
+
+def read_weights(g, names, repair=False):
+    required = ('boneCapture_index', 'boneCapture_data')
+    if any(g.findPointAttrib(x) is None for x in required) or g.findGlobalAttrib('boneCapture_pCaptPath') is None:
+        raise ValueError('Input 1 requires painted boneCapture weights (packed or unpacked).')
+    paths = g.attribValue('boneCapture_pCaptPath')
+    # Exact KineFX name mapping only: do not silently guess legacy object capture paths.
+    lookup = {n:i for i,n in enumerate(names)}
+    mapping = []
+    for path in paths:
+        if path not in lookup:
+            raise ValueError('Capture path %r is not a joint name. Convert legacy capture paths to exact KineFX names.' % path)
+        mapping.append(lookup[path])
+    W = np.zeros((len(g.points()), len(names)))
+    for i,p in enumerate(g.points()):
+        idx = p.intListAttribValue(required[0]); val = p.floatListAttribValue(required[1])
+        if len(idx) != len(val):
+            raise ValueError('Capture index/weight lengths differ.')
+        for k,w in zip(idx,val):
+            if not np.isfinite(w) or w < 0:
+                raise ValueError('Invalid capture weight.')
+            if w == 0:
+                continue
+            if k < 0 or k >= len(mapping):
+                raise ValueError('Invalid positive-weight capture index.')
+            W[i,mapping[k]] += w
+    sums = W.sum(axis=1)
+    missing = np.flatnonzero(sums <= 0)
+    donors = np.empty(0, dtype=int)
+    distances = np.empty(0)
+    if len(missing):
+        if not repair:
+            raise ValueError('%d / %d rest vertices are unweighted. Enable Repair Unweighted Vertices to copy nearest weighted-vertex weights, or repair capture upstream.' % (len(missing), len(W)))
+        W, missing, donors, distances = fill_missing_weights(positions(g), W)
+        sums = W.sum(axis=1)
+        print('V2B: repaired %d unweighted vertices. Maximum donor distance: %.8g scene units.' % (len(missing), distances.max()))
+    # Keep point order/topology unchanged; retain diagnostic marks on REST output.
+    import hou
+    for name, default in [('v2b_repaired_capture', 0), ('v2b_capture_donor', -1), ('v2b_capture_donor_distance', 0.)]:
+        oldattr = g.findPointAttrib(name)
+        if oldattr is not None:
+            oldattr.destroy()
+        g.addAttrib(hou.attribType.Point, name, default)
+    points = g.points()
+    for i, donor, distance in zip(missing, donors, distances):
+        points[int(i)].setAttribValue('v2b_repaired_capture', 1)
+        points[int(i)].setAttribValue('v2b_capture_donor', int(donor))
+        points[int(i)].setAttribValue('v2b_capture_donor_distance', float(distance))
+    return W / sums[:,None]
+
+
+def signature(node):
+    cfg = {k:node.evalParm(k) for k in SOLVE_KEYS}
+    cfg['inputs'] = [(c.inputIndex(), c.inputNode().path(), c.outputIndex()) for c in node.inputConnections() if c.inputIndex() < 3]
+    cfg['version'] = VERSION
+    return json.dumps(cfg, sort_keys=True)
+
+
+def check_cfg(c, n):
+    if c['end'] < c['start'] or c['addbones'] < 0 or c['addbones'] > n:
+        raise ValueError('Invalid frame range or extra bone count (must be 0..vertex count).')
+    if not 0 < c['radius'] or not 0 < c['share'] < 1:
+        raise ValueError('Radius must be positive; helper weight share must be between 0 and 1.')
+    if c['fitpoints'] < 0 or c['placementframes'] < 1 or c['iterations'] < 1:
+        raise ValueError('Invalid sampling/iteration settings.')
+    if not 1e-12 <= c['tolerance'] <= 0.01 or min(c['restreg'],c['temporal']) < 0:
+        raise ValueError('Invalid solver tolerance or regularization.')
+
+
+def make_rig(names, B, parents, original):
+    import hou
+    g = hou.Geometry()
+    name = g.addAttrib(hou.attribType.Point, 'name', '')
+    trans = g.addAttrib(hou.attribType.Point, 'transform', tuple(np.eye(3).ravel()))
+    extra = g.addAttrib(hou.attribType.Point, 'v2b_helper', 0)
+    pts = []
+    for j,n in enumerate(names):
+        p = g.createPoint(); p.setPosition(tuple(B[j,:3,3]))
+        p.setAttribValue(name,n); p.setAttribValue(trans,tuple(B[j,:3,:3].T.ravel()))
+        p.setAttribValue(extra,int(j>=original)); pts.append(p)
+    for j,p in enumerate(parents):
+        if p >= 0:
+            poly = g.createPolygon(is_closed=False); poly.addVertex(pts[p]); poly.addVertex(pts[j])
+    return g
+
+
+def make_mesh(source, W, names, B):
+    import hou
+    g = hou.Geometry(source)
+    for a in list(g.pointAttribs()) + list(g.globalAttribs()):
+        if a.name().startswith('boneCapture'):
+            a.destroy()
+    ai = g.addArrayAttrib(hou.attribType.Point,'boneCapture_index',hou.attribData.Int)
+    aw = g.addArrayAttrib(hou.attribType.Point,'boneCapture_data',hou.attribData.Float)
+    ap = g.addArrayAttrib(hou.attribType.Global,'boneCapture_pCaptPath',hou.attribData.String)
+    ad = g.addArrayAttrib(hou.attribType.Global,'boneCapture_pCaptData',hou.attribData.Float, tuple_size=20)
+    g.setGlobalAttribValue(ap,tuple(names))
+    data = np.column_stack([np.linalg.inv(B).transpose(0,2,1).reshape(-1,16),np.tile([1.,1.,0.,1.],(len(B),1))])
+    g.setGlobalAttribValue(ad,tuple(data.ravel()))
+    for p,row in zip(g.points(),W):
+        ix = np.flatnonzero(row>0)
+        p.setAttribValue(ai,tuple(int(i) for i in ix)); p.setAttribValue(aw,tuple(float(row[i]) for i in ix))
+    g.incrementAllDataIds()
+    result = hou.Geometry()
+    hou.sopNodeTypeCategory().nodeVerb('captureattribpack').execute(result,[g])
+    if result.findPointAttrib('boneCapture') is None:
+        raise ValueError('Capture Attribute Pack did not create boneCapture.')
+    return result
+
+
+def bake(node):
+    import hou
+    import shutil
+    ins = [node.node(n) for n in ('INPUT_REST', 'INPUT_CAPTURE', 'INPUT_TARGET')]
+    if len(ins)<3 or any(n is None for n in ins[:3]):
+        raise ValueError('Connect rest captured mesh, original rest skeleton, animated mesh.')
+    cfg = {k:node.evalParm(k) for k in SOLVE_KEYS}
+    sig = signature(node)
+    rest = ins[0].geometryAtFrame(cfg['restframe']).freeze()
+    skeleton = ins[1].geometryAtFrame(cfg['restframe']).freeze()
+    Pworld = positions(rest); check_cfg(cfg,len(Pworld))
+    if len(Pworld)<3:
+        raise ValueError('At least three rest vertices are required.')
+    names,Bworld,parents = read_rig(skeleton); original=len(names)
+    capture = unpack_capture(rest)
+    W = read_weights(capture, names, repair=cfg['repairunweighted'])
+    # Normalize positions for stable tolerances; preserve the world origin.
+    scale = float(np.linalg.norm(np.ptp(Pworld,axis=0)))
+    if scale<=1e-12:
+        raise ValueError('Rest geometry has zero extent.')
+    P=Pworld/scale; B=Bworld.copy(); B[:,:3,3]/=scale
+    frames=np.arange(int(cfg['start']),int(cfg['end'])+1,dtype=int)
+    topo=topology(rest); restids=None
+    if rest.findPointAttrib('id') is not None:
+        restids=rest.pointIntAttribValues('id')
+        if len(set(restids))!=len(restids):
+            raise ValueError('Rest point id values must be unique.')
+    targets=[]
+    with hou.InterruptableOperation('Vertex to Bones: bake',open_interrupt_dialog=True) as op:
+        def tick(x=None):
+            op.updateProgress(0.0 if x is None else float(x))
+        for f in frames:
+            tick(); g=ins[2].geometryAtFrame(float(f))
+            if len(g.points())!=len(P) or topology(g)!=topo:
+                raise ValueError('Target topology/point count differs at frame %s.' % f)
+            if restids is not None and (g.findPointAttrib('id') is None or g.pointIntAttribValues('id')!=restids):
+                raise ValueError('Point id order differs at frame %s.' % f)
+            targets.append(positions(g)/scale)
+        targets=np.asarray(targets)
+        sample=np.unique(np.linspace(0,len(frames)-1,min(cfg['placementframes'],len(frames)),dtype=int))
+        selected=[]; history=[]
+        q,err,status=fit_clip(P,targets[sample],W,B,parents,original,cfg,tick=tick)
+        history.append(float(np.sqrt(np.mean(err**2))*scale))
+        for k in range(cfg['addbones']):
+            W,B,parents,seed,donor=add_helper(P,W,B,parents,original,err,selected,cfg)
+            selected.append(seed)
+            name='v2b_helper_%03d' % (k+1)
+            while name in names:
+                name += '_'
+            names.append(name)
+            init=np.pad(q,((0,0),(0,1),(0,0)))
+            q,err,status=fit_clip(P,targets[sample],W,B,parents,original,cfg,initial=init,tick=tick)
+            history.append(float(np.sqrt(np.mean(err**2))*scale))
+            print('V2B helper %d/%d: vertex %d, parent %s, sample RMS %.6g' % (k+1,cfg['addbones'],seed,names[donor],history[-1]))
+        # Warm-start each full frame with its nearest placement pose, then temporal solve.
+        # Interpolate seed rotvecs only for initialization; baked playback uses exact frames.
+        init=np.empty((len(frames),len(B),6))
+        for j in range(len(B)):
+            for c in range(6):
+                init[:,j,c]=np.interp(np.arange(len(frames)),sample,q[:,j,c])
+        q,err,status=fit_clip(P,targets,W,B,parents,original,cfg,initial=init,tick=tick)
+        G=np.stack([forward(x,B,parents) for x in q]); G[:,:,:3,3]*=scale
+        B[:,:3,3]*=scale; err*=scale
+        mesh=make_mesh(capture,W,names,B); rig=make_rig(names,B,parents,original)
+        # Rest-pose invariant protects bind-space and helper-weight construction.
+        binderr=float(np.max(np.abs(skin(Pworld,W,B,B)-Pworld)))
+        if binderr > scale*1e-8:
+            raise ValueError('Internal rest-pose skinning check failed.')
+        base=hou.expandString(node.evalParm('cachedir'))
+        os.makedirs(base,exist_ok=True)
+        path=os.path.join(base,'bake_'+uuid.uuid4().hex)
+        os.makedirs(path)
+        try:
+            mesh.saveToFile(os.path.join(path,'rest.bgeo.sc'))
+            rig.saveToFile(os.path.join(path,'capture.bgeo.sc'))
+            np.savez_compressed(os.path.join(path,'clip.npz'),G=G,B=B,W=W,P=Pworld,
+                                errors=err,frames=frames,parents=parents,status=status,
+                                history=np.asarray(history),signature=np.asarray(sig))
+        except Exception:
+            shutil.rmtree(path,ignore_errors=True)
+            raise
+    # Only publish a fully completed bake. Previous successful bake survives failure.
+    node.setUserData('v2b_bake',path)
+    CACHE.pop(node.sessionId(),None)
+    node.parm('revision').set(node.evalParm('revision')+1)
+    report='Baked %d frames; %d original + %d helpers. RMS %.6g; max %.6g. %d frames hit iteration limit.' % (len(frames),original,len(B)-original,np.sqrt(np.mean(err**2)),err.max(),np.count_nonzero(status==0))
+    node.parm('report').set(report)
+    print(report)
+
+
+def load(node):
+    import hou
+    path=node.userData('v2b_bake')
+    if not path:
+        raise hou.NodeError('Connect the three inputs, set the frame range, then press Solve / Bake.')
+    key=node.sessionId()
+    if key not in CACHE or CACHE[key]['path']!=path:
+        with np.load(os.path.join(path,'clip.npz'),allow_pickle=False) as f:
+            c={k:f[k] for k in f.files}
+        c['mesh']=hou.Geometry(); c['mesh'].loadFromFile(os.path.join(path,'rest.bgeo.sc'))
+        c['rig']=hou.Geometry(); c['rig'].loadFromFile(os.path.join(path,'capture.bgeo.sc'))
+        c['path']=path; CACHE[key]=c
+    c=CACHE[key]
+    if str(c['signature'])!=signature(node):
+        raise hou.NodeError('Inputs or solve settings changed. Press Solve / Bake again.')
+    return c
+
+
+def cook(sop,kind):
+    import hou
+    node=sop.parent()
+    node.evalParm('revision') # Register explicit bake invalidation dependency.
+    c=load(node); out=sop.geometry(); out.clear()
+    if kind=='rest':
+        out.merge(c['mesh']); return
+    if kind=='capture':
+        out.merge(c['rig']); return
+    frame=hou.frame() # Makes this Python SOP time dependent.
+    idx=int(np.argmin(np.abs(c['frames']-frame)))
+    G=c['G'][idx]
+    if kind=='animated':
+        out.merge(c['rig'])
+        out.setPointFloatAttribValues('P',tuple(G[:,:3,3].ravel()))
+        out.setPointFloatAttribValues('transform',tuple(G[:,:3,:3].transpose(0,2,1).ravel()))
+    else:
+        out.merge(c['mesh'])
+        pred=skin(c['P'],c['W'],c['B'],G)
+        out.setPointFloatAttribValues('P',tuple(pred.ravel()))
+        e=c['errors'][idx]; limit=max(float(node.evalParm('errorlimit')),1e-12)
+        t=np.clip(e/limit,0,1)
+        # Blue -> cyan -> green -> yellow -> red, fixed world-unit threshold.
+        anchors=np.array([[0,0,1],[0,1,1],[0,1,0],[1,1,0],[1,0,0]],float)
+        u=t*4; lo=np.minimum(u.astype(int),3); a=(u-lo)[:,None]
+        color=anchors[lo]*(1-a)+anchors[lo+1]*a
+        for name,size in [('Cd',3),('v2b_error',1)]:
+            old=out.findPointAttrib(name)
+            if old is not None:
+                old.destroy()
+            out.addAttrib(hou.attribType.Point,name,(0.,)*size if size>1 else 0.)
+        out.setPointFloatAttribValues('Cd',tuple(color.ravel()))
+        out.setPointFloatAttribValues('v2b_error',tuple(e))
+        for name,value in [('v2b_rms_error',np.sqrt(np.mean(e*e))),('v2b_max_error',e.max()),('v2b_sampled_frame',c['frames'][idx])]:
+            if out.findGlobalAttrib(name) is None:
+                out.addAttrib(hou.attribType.Global,name,0.)
+            out.setGlobalAttribValue(name,float(value))
+
+
+def button(node):
+    import hou
+    try:
+        bake(node)
+    except hou.OperationInterrupted:
+        hou.ui.displayMessage('Bake cancelled. Previous completed bake retained.')
+    except Exception as exc:
+        import traceback
+        traceback.print_exc()
+        hou.ui.displayMessage(str(exc),severity=hou.severityType.Error)
+
+
+def verify(node):
+    """Run inside Houdini: compare native Bone Deform against the numerical solver."""
+    import hou
+    c=load(node); deform=node.node('CHECK_BONE_DEFORM')
+    worst=0.
+    for i in sorted(set([0,len(c['frames'])//2,len(c['frames'])-1])):
+        actual=positions(deform.geometryAtFrame(float(c['frames'][i])))
+        expected=skin(c['P'],c['W'],c['B'],c['G'][i])
+        if actual.shape!=expected.shape:
+            raise ValueError('Bone Deform output has the wrong point count.')
+        worst=max(worst,float(np.max(np.linalg.norm(actual-expected,axis=1))))
+    scale=max(float(np.linalg.norm(np.ptp(c['P'],axis=0))),1e-12)
+    if worst > scale*2e-5:
+        raise ValueError('Bone Deform parity FAILED: max difference %.8g. Inspect CHECK_BONE_DEFORM: use linear skinning and point transforms from inputs 2/3.'%worst)
+    hou.ui.displayMessage('Bone Deform parity passed at start/middle/end. Max difference: %.8g scene units.'%worst)
+
+
+
+
+import hou
+import time
+import functools
+from scipy.spatial import cKDTree
+from scipy.sparse import csr_matrix, eye, vstack
+
+VERSION = "2.0.1-analytic-logged"
+CACHE = {}
+
+EXTRA_KEYS = (
+    "previewpoints",
+    "previewiterations",
+    "helperiterations",
+    "refineevery",
+    "previewrefine",
+    "exclude_repaired",
+    "datarevision",
+)
+SOLVE_KEYS = tuple(dict.fromkeys(SOLVE_KEYS + EXTRA_KEYS))
+
+_RUN_STARTED = time.perf_counter()
+
+
+# ======================================================================
+# Logging and progress
+# ======================================================================
+
+def log(message):
+    elapsed = time.perf_counter() - _RUN_STARTED
+    print(
+        "[V2B %s | +%.1fs] %s"
+        % (time.strftime("%H:%M:%S"), elapsed, message),
+        flush=True,
+    )
+
+
+class Progress:
+    def __init__(self, operation):
+        self.operation = operation
+        self.fraction = 0.0
+        self.label = "Preparing"
+        self.stage_started = time.perf_counter()
+        self.last_ui = 0.0
+        self.last_heartbeat = self.stage_started
+
+    def set(self, fraction, label):
+        self.fraction = max(
+            self.fraction, min(float(fraction), 1.0)
+        )
+        self.label = label
+        self.stage_started = time.perf_counter()
+        self.last_heartbeat = self.stage_started
+        log("PROGRESS %.1f%% | %s" % (
+            self.fraction * 100.0, label
+        ))
+        self.pulse(force=True)
+
+    def pulse(self, force=False):
+        now = time.perf_counter()
+
+        if now - self.last_heartbeat >= 5.0:
+            log("WORKING | %s | stage elapsed %.1fs" % (
+                self.label, now - self.stage_started
+            ))
+            self.last_heartbeat = now
+
+        if force or now - self.last_ui >= 0.1:
+            self.operation.updateLongProgress(
+                self.fraction, self.label
+            )
+            self.last_ui = now
+
+
+def digest(*items):
+    h = hashlib.sha256()
+    for item in items:
+        if isinstance(item, np.ndarray):
+            a = np.ascontiguousarray(item)
+            h.update(str(a.dtype).encode())
+            h.update(str(a.shape).encode())
+            h.update(a.tobytes())
+        else:
+            encoded = json.dumps(
+                item, sort_keys=True, default=str
+            ).encode()
+            h.update(str(len(encoded)).encode())
+            h.update(encoded)
+    return h.hexdigest()
+
+
+def atomic_npz(path, compressed=False, **arrays):
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    temporary = path + "." + uuid.uuid4().hex + ".tmp"
+    started = time.perf_counter()
+    log("WRITE CACHE START | " + path)
+
+    try:
+        with open(temporary, "wb") as stream:
+            writer = np.savez_compressed if compressed else np.savez
+            writer(stream, **arrays)
+        os.replace(temporary, path)
+    finally:
+        if os.path.exists(temporary):
+            os.remove(temporary)
+
+    log("WRITE CACHE DONE | %.2fs | %.2f MB" % (
+        time.perf_counter() - started,
+        os.path.getsize(path) / 1048576.0,
+    ))
+
+
+def read_npz(path):
+    started = time.perf_counter()
+    log("LOAD CACHE START | " + path)
+    with np.load(path, allow_pickle=False) as archive:
+        result = {key: archive[key] for key in archive.files}
+    log("LOAD CACHE DONE | %.2fs" % (
+        time.perf_counter() - started
+    ))
+    return result
+
+
+# ======================================================================
+# Precomputed FK/skinning and analytic sparse Jacobian
+# ======================================================================
+
+def skew(v):
+    v = np.asarray(v, dtype=float)
+    result = np.zeros(v.shape[:-1] + (3, 3))
+    result[..., 0, 1] = -v[..., 2]
+    result[..., 0, 2] =  v[..., 1]
+    result[..., 1, 0] =  v[..., 2]
+    result[..., 1, 2] = -v[..., 0]
+    result[..., 2, 0] = -v[..., 1]
+    result[..., 2, 1] =  v[..., 0]
+    return result
+
+
+def rotation_right_jacobian(r):
+    r = np.asarray(r, dtype=float)
+    theta2 = np.sum(r * r, axis=-1)
+    theta = np.sqrt(theta2)
+
+    safe2 = np.maximum(theta2, 1e-24)
+    safe3 = np.maximum(theta2 * theta, 1e-24)
+
+    a = np.where(
+        theta2 < 1e-8,
+        0.5 - theta2 / 24.0 + theta2 * theta2 / 720.0,
+        (1.0 - np.cos(theta)) / safe2,
+    )
+    b = np.where(
+        theta2 < 1e-8,
+        1.0 / 6.0 - theta2 / 120.0 + theta2 * theta2 / 5040.0,
+        (theta - np.sin(theta)) / safe3,
+    )
+
+    K = skew(r)
+    return (
+        np.eye(3)
+        - a[..., None, None] * K
+        + b[..., None, None] * (K @ K)
+    )
+
+
+class FastModel:
+    def __init__(self, P, W, B, parents, mask=None):
+        self.P = np.asarray(P, dtype=float)
+        self.W = np.asarray(W, dtype=float)
+        self.B = np.asarray(B, dtype=float)
+        self.parents = np.asarray(parents, dtype=int)
+
+        self.n = len(P)
+        self.joints = len(B)
+        self.order = order_of(self.parents)
+        self.inverse_bind = np.linalg.inv(self.B)
+        self.local_bind = local_rest(self.B, self.parents)
+
+        # Only store actual nonzero skin influences.
+        self.vi, self.ji = np.nonzero(self.W > 0)
+        self.ew = self.W[self.vi, self.ji]
+
+        inverse = self.inverse_bind[self.ji]
+        self.bind_points = (
+            np.einsum(
+                "eab,eb->ea",
+                inverse[:, :3, :3],
+                self.P[self.vi],
+            )
+            + inverse[:, :3, 3]
+        )
+
+        self.mask = None if mask is None else np.asarray(mask, bool)
+        self.parts = []
+        self.rows = np.empty(0, int)
+        self.cols = np.empty(0, int)
+
+        if self.mask is not None:
+            self.nr = int(self.mask.sum())
+            columns = np.full(self.mask.shape, -1, int)
+            columns[self.mask] = np.arange(self.nr)
+
+            # Descendant influence mass for each joint.
+            self.mass = self.W.T.copy()
+            for j in reversed(self.order):
+                parent = self.parents[j]
+                if parent >= 0:
+                    self.mass[parent] += self.mass[j]
+
+            rows = []
+            cols = []
+
+            for j in range(self.joints):
+                channels = np.flatnonzero(self.mask[j])
+                ids = np.flatnonzero(self.mass[j] > 0)
+
+                if not len(channels) or not len(ids):
+                    continue
+
+                shape = (len(ids), 3, len(channels))
+                row = (
+                    3 * ids[:, None, None]
+                    + np.arange(3)[None, :, None]
+                )
+                rows.append(np.broadcast_to(row, shape).ravel())
+                cols.append(np.broadcast_to(
+                    columns[j, channels][None, None, :],
+                    shape,
+                ).ravel())
+                self.parts.append((j, ids, channels))
+
+            if rows:
+                self.rows = np.concatenate(rows)
+                self.cols = np.concatenate(cols)
+
+        self.last_q = None
+        self.G = None
+        self.pred = None
+        self.contributions = None
+
+    def evaluate(self, q):
+        q = np.asarray(q, dtype=float)
+
+        if self.last_q is not None and np.array_equal(q, self.last_q):
+            return self.G, self.pred
+
+        L = self.local_bind.copy()
+        L[:, :3, :3] = (
+            self.local_bind[:, :3, :3]
+            @ Rotation.from_rotvec(q[:, :3]).as_matrix()
+        )
+        L[:, :3, 3] += q[:, 3:]
+
+        G = np.empty_like(L)
+        for j in self.order:
+            parent = self.parents[j]
+            G[j] = L[j] if parent < 0 else G[parent] @ L[j]
+
+        world = (
+            np.einsum(
+                "eab,eb->ea",
+                G[self.ji, :3, :3],
+                self.bind_points,
+            )
+            + G[self.ji, :3, 3]
+        )
+        contributions = world * self.ew[:, None]
+
+        pred = np.column_stack([
+            np.bincount(
+                self.vi,
+                weights=contributions[:, axis],
+                minlength=self.n,
+            )
+            for axis in range(3)
+        ])
+
+        self.last_q = q.copy()
+        self.G = G
+        self.pred = pred
+        self.contributions = contributions
+        return G, pred
+
+    def jacobian(self, q):
+        G, _ = self.evaluate(q)
+
+        subtree = np.zeros((self.joints, self.n, 3))
+        subtree[self.ji, self.vi] = self.contributions
+
+        for j in reversed(self.order):
+            parent = self.parents[j]
+            if parent >= 0:
+                subtree[parent] += subtree[j]
+
+        Jr = rotation_right_jacobian(q[:, :3])
+        blocks = []
+
+        for j, ids, channels in self.parts:
+            mass = self.mass[j, ids]
+            pivot_vectors = (
+                subtree[j, ids]
+                - mass[:, None] * G[j, :3, 3]
+            )
+
+            axes = G[j, :3, :3] @ Jr[j]
+            rotation_block = -skew(pivot_vectors) @ axes
+
+            parent = self.parents[j]
+            translation_axes = (
+                np.eye(3) if parent < 0 else G[parent, :3, :3]
+            )
+            translation_block = (
+                mass[:, None, None] * translation_axes
+            )
+
+            block = np.concatenate(
+                [rotation_block, translation_block], axis=2
+            )
+            blocks.append(block[:, :, channels].ravel())
+
+        values = (
+            np.concatenate(blocks)
+            if blocks else np.empty(0, float)
+        )
+
+        return csr_matrix(
+            (values, (self.rows, self.cols)),
+            shape=(self.n * 3, self.nr),
+        )
+
+
+def fit_ids(W, count):
+    n = len(W)
+    count = n if int(count) == 0 else min(n, max(1, int(count)))
+    ids = np.linspace(0, n - 1, count, dtype=int)
+
+    # Ensure small influences have at least one representative vertex.
+    strongest = np.argmax(W, axis=0)
+    return np.unique(np.r_[ids, strongest])
+
+
+def solve_pose(model, target, seed, previous, cfg,
+               iterations, pulse, verbose=True):
+    mask = model.mask
+    nr = int(mask.sum())
+
+    if nr == 0:
+        return seed.copy(), 1, 0
+
+    started = time.perf_counter()
+    last_print = started
+    counts = {"residual": 0, "jacobian": 0}
+
+    if verbose:
+        log(
+            "SOLVE START | vertices %d | parameters %d | "
+            "max evaluations %d"
+            % (model.n, nr, iterations)
+        )
+
+    base = seed.copy()
+    x0 = base[mask].copy()
+    prior = previous[mask].copy()
+
+    data_scale = 1.0 / np.sqrt(model.n)
+    rest_scale = np.sqrt(float(cfg["restreg"]) / nr)
+    time_scale = np.sqrt(float(cfg["temporal"]) / nr)
+    regularizer = eye(nr, format="csr")
+
+    def unpack(x):
+        q = base.copy()
+        q[mask] = x
+        return q
+
+    def fun(x):
+        nonlocal last_print
+        pulse()
+        counts["residual"] += 1
+
+        _, predicted = model.evaluate(unpack(x))
+        difference = predicted - target
+        pieces = [difference.ravel() * data_scale]
+
+        if rest_scale > 0:
+            pieces.append(rest_scale * x)
+        if time_scale > 0:
+            pieces.append(time_scale * (x - prior))
+
+        now = time.perf_counter()
+        if verbose and now - last_print >= 5.0:
+            rms = np.sqrt(np.mean(np.sum(difference ** 2, axis=1)))
+            log(
+                "SOLVE WORKING | residual calls %d | Jacobians %d | "
+                "normalized vertex RMS %.6g | %.1fs"
+                % (
+                    counts["residual"], counts["jacobian"],
+                    rms, now - started,
+                )
+            )
+            last_print = now
+
+        return np.concatenate(pieces)
+
+    def jac(x):
+        pulse()
+        counts["jacobian"] += 1
+        pieces = [model.jacobian(unpack(x)) * data_scale]
+
+        if rest_scale > 0:
+            pieces.append(regularizer * rest_scale)
+        if time_scale > 0:
+            pieces.append(regularizer * time_scale)
+
+        return vstack(pieces, format="csr")
+
+    result = least_squares(
+        fun,
+        x0,
+        jac=jac,
+        method="trf",
+        tr_solver="lsmr",
+        x_scale=1.0,
+        max_nfev=int(iterations),
+        ftol=float(cfg["tolerance"]),
+        xtol=float(cfg["tolerance"]),
+        gtol=float(cfg["tolerance"]),
+    )
+
+    if verbose:
+        log("SOLVE DONE | %.2fs | evaluations %d | status %d | %s" % (
+            time.perf_counter() - started,
+            result.nfev,
+            result.status,
+            str(result.message).replace("\n", " "),
+        ))
+
+    return unpack(result.x), int(result.status), int(result.nfev)
+
+
+def rigid_seed(P, target, B, parents, allow_translation):
+    q = np.zeros((len(B), 6))
+    roots = np.flatnonzero(np.asarray(parents) < 0)
+
+    if len(roots) != 1:
+        return q
+
+    a = P.mean(axis=0)
+    b = target.mean(axis=0)
+    U, _, Vt = np.linalg.svd((P - a).T @ (target - b))
+
+    R = Vt.T @ U.T
+    if np.linalg.det(R) < 0:
+        Vt[-1] *= -1
+        R = Vt.T @ U.T
+
+    t = b - R @ a
+    root = int(roots[0])
+    rest_R = B[root, :3, :3]
+
+    q[root, :3] = Rotation.from_matrix(
+        rest_R.T @ R @ rest_R
+    ).as_rotvec()
+
+    if allow_translation:
+        rest_t = B[root, :3, 3]
+        q[root, 3:] = R @ rest_t + t - rest_t
+
+    return q
+
+
+# ======================================================================
+# Input validation
+# ======================================================================
+
+def read_target(data, frame):
+    started = time.perf_counter()
+    log("READ TARGET START | frame %s" % frame)
+
+    g = data["target_node"].geometryAtFrame(float(frame))
+
+    if (
+        len(g.points()) != len(data["P"])
+        or topology(g) != data["topology"]
+    ):
+        raise ValueError(
+            "Target point count/topology differs at frame %s." % frame
+        )
+
+    ids = data["point_ids"]
+    if ids is not None:
+        if (
+            g.findPointAttrib("id") is None
+            or g.pointIntAttribValues("id") != ids
+        ):
+            raise ValueError(
+                "Target point ID order differs at frame %s." % frame
+            )
+
+    result = positions(g) / data["scale"]
+
+    log("READ TARGET DONE | frame %s | %.2fs" % (
+        frame, time.perf_counter() - started
+    ))
+    return result
+
+
+def prepare_data(node, cfg, progress):
+    connections = {
+        c.inputIndex(): c for c in node.inputConnections()
+    }
+    if any(i not in connections for i in range(3)):
+        raise ValueError("Connect all three inputs.")
+
+    proxies = [
+        node.node(name)
+        for name in ("INPUT_REST", "INPUT_CAPTURE", "INPUT_TARGET")
+    ]
+    if any(p is None for p in proxies):
+        raise ValueError("Missing internal input proxies.")
+
+    progress.set(0.0, "Reading rest mesh and capture pose")
+    rest = proxies[0].geometryAtFrame(cfg["restframe"]).freeze()
+    rig = proxies[1].geometryAtFrame(cfg["restframe"]).freeze()
+
+    world_P = positions(rest)
+    check_cfg(cfg, len(world_P))
+
+    if len(world_P) < 3:
+        raise ValueError("At least three rest vertices are required.")
+
+    names, world_B, parents = read_rig(rig)
+
+    log("UNPACK CAPTURE START")
+    capture = unpack_capture(rest)
+    W = read_weights(
+        capture, names, repair=cfg["repairunweighted"]
+    )
+    log("UNPACK CAPTURE DONE | %d vertices | %d original joints" % (
+        len(world_P), len(world_B)
+    ))
+
+    scale = float(np.linalg.norm(np.ptp(world_P, axis=0)))
+    if scale <= 1e-12:
+        raise ValueError("Rest geometry has zero extent.")
+
+    B = world_B.copy()
+    B[:, :3, 3] /= scale
+    P = world_P / scale
+
+    repaired = np.asarray(
+        capture.pointIntAttribValues("v2b_repaired_capture"),
+        dtype=bool,
+    )
+
+    frames = np.arange(
+        int(cfg["start"]), int(cfg["end"]) + 1,
+        dtype=int,
+    )
+    sample_ids = np.unique(np.linspace(
+        0, len(frames) - 1,
+        min(int(cfg["placementframes"]), len(frames)),
+        dtype=int,
+    ))
+    sample_frames = frames[sample_ids]
+
+    topo = topology(rest)
+    point_ids = None
+
+    if rest.findPointAttrib("id") is not None:
+        point_ids = rest.pointIntAttribValues("id")
+        if len(set(point_ids)) != len(point_ids):
+            raise ValueError("Rest point IDs are not unique.")
+
+    data = {
+        "P": P,
+        "world_P": world_P,
+        "B": B,
+        "W": W,
+        "parents": parents,
+        "names": names,
+        "original": len(B),
+        "scale": scale,
+        "capture": capture,
+        "topology": topo,
+        "point_ids": point_ids,
+        "target_node": proxies[2],
+        "repaired": repaired,
+        "frames": frames,
+        "sample_frames": sample_frames,
+    }
+
+    targets = []
+    for i, frame in enumerate(sample_frames):
+        progress.set(
+            0.05 * i / len(sample_frames),
+            "Reading preview frame %s | %d/%d" %
+            (frame, i + 1, len(sample_frames)),
+        )
+        targets.append(read_target(data, frame))
+
+    data["targets"] = np.asarray(targets)
+    return data
+
+
+# ======================================================================
+# Preview fitting and helper placement
+# ======================================================================
+
+def fit_samples(data, state, cfg, iterations, progress,
+                low, high, label, helper_only=False):
+    P = data["P"]
+    W = state["W"]
+    B = state["B"]
+    parents = state["parents"]
+
+    ids = fit_ids(W, cfg["previewpoints"])
+    mask = active_channels(
+        parents, data["original"],
+        cfg["roottranslation"], cfg["helpertranslation"],
+    )
+
+    if helper_only:
+        mask[:-1] = False
+
+    log("PRECOMPUTE FIT MODEL START | " + label)
+    fitted = FastModel(P[ids], W[ids], B, parents, mask)
+    complete = FastModel(P, W, B, parents)
+    log("PRECOMPUTE FIT MODEL DONE")
+
+    result = []
+    errors = []
+    statuses = []
+    previous = np.zeros((len(B), 6))
+    total = len(data["sample_frames"])
+
+    for i, frame in enumerate(data["sample_frames"]):
+        progress.set(
+            low + (high - low) * i / total,
+            "%s | frame %s | %d/%d" %
+            (label, frame, i + 1, total),
+        )
+
+        q, status, _ = solve_pose(
+            fitted,
+            data["targets"][i, ids],
+            state["q"][i],
+            previous,
+            cfg,
+            iterations,
+            progress.pulse,
+        )
+
+        log("MEASURE ALL-VERTEX ERROR START | frame %s" % frame)
+        _, predicted = complete.evaluate(q)
+        error = np.linalg.norm(
+            predicted - data["targets"][i], axis=1
+        )
+        log("MEASURE ALL-VERTEX ERROR DONE | RMS %.6g scene units" % (
+            np.sqrt(np.mean(error ** 2)) * data["scale"]
+        ))
+
+        result.append(q)
+        errors.append(error)
+        statuses.append(status)
+        previous = q
+
+    updated = dict(state)
+    updated["q"] = np.asarray(result)
+    updated["err"] = np.asarray(errors)
+    updated["status"] = np.asarray(statuses)
+    return updated
+
+
+def append_helper(data, state, cfg, neighbors, distances):
+    P = data["P"]
+    W = state["W"]
+    B = state["B"]
+    parents = state["parents"]
+    selected = state["selected"].astype(int).tolist()
+    original = data["original"]
+
+    eligible = np.max(W[:, :original], axis=1) > 1e-10
+    if cfg["exclude_repaired"]:
+        eligible &= ~data["repaired"]
+    eligible[selected] = False
+
+    if not np.any(eligible):
+        raise ValueError(
+            "No eligible helper seeds remain. Reduce the helper count "
+            "or inspect excluded/repaired vertices."
+        )
+
+    spatial_distance = np.full(len(P), np.inf)
+    centers = P[selected] if selected else B[:original, :3, 3]
+
+    for center in centers:
+        spatial_distance = np.minimum(
+            spatial_distance,
+            np.linalg.norm(P - center, axis=1),
+        )
+
+    if int(cfg["placement"]) == 0:
+        error2 = np.mean(state["err"] ** 2, axis=0)
+        valid_neighbor = neighbors < len(P)
+        safe_neighbor = np.minimum(neighbors, len(P) - 1)
+
+        if cfg["exclude_repaired"]:
+            valid_neighbor &= ~data["repaired"][safe_neighbor]
+
+        kernel = np.maximum(
+            1.0 - distances / float(cfg["radius"]), 0.0
+        )
+        kernel = np.where(valid_neighbor, kernel, 0.0)
+
+        score = np.sum(
+            error2[safe_neighbor] * kernel, axis=1
+        ) / np.maximum(kernel.sum(axis=1), 1e-12)
+
+        if np.max(score[eligible]) < 1e-20:
+            score = spatial_distance
+    else:
+        score = spatial_distance
+
+    score = score.copy()
+    score[~eligible] = -np.inf
+
+    seed = int(np.argmax(score))
+    donor = int(np.argmax(W[seed, :original]))
+
+    distance = np.linalg.norm(P - P[seed], axis=1)
+    u = distance / float(cfg["radius"])
+
+    kernel = np.maximum(1.0 - u, 0.0) ** 2
+    kernel *= 1.0 + 2.0 * np.minimum(u, 1.0)
+
+    new_weight = W[:, donor] * float(cfg["share"]) * kernel
+    new_W = np.column_stack([W, new_weight])
+    new_W[:, donor] -= new_weight
+
+    helper = B[donor].copy()
+    helper[:3, 3] = P[seed]
+
+    names = state["names"].tolist()
+    name = "v2b_helper_%03d" % (len(selected) + 1)
+    while name in names:
+        name += "_"
+    names.append(name)
+
+    log("ADD HELPER | %s | vertex %d | parent %s" % (
+        name, seed, names[donor]
+    ))
+
+    return {
+        "W": new_W,
+        "B": np.concatenate([B, helper[None]]),
+        "parents": np.r_[parents, donor],
+        "names": np.asarray(names),
+        "selected": np.asarray(selected + [seed], dtype=int),
+        "q": np.pad(state["q"], ((0, 0), (0, 1), (0, 0))),
+    }
+
+
+def placement_cache(node, data, cfg, progress, upper):
+    # Count is excluded so increasing it can extend cached placement.
+    # Include every setting that affects the placement prefix.
+    placement_cfg = {
+        key: cfg[key]
+        for key in (
+            "placement", "radius", "share",
+            "previewpoints", "previewiterations",
+            "helperiterations", "refineevery", "previewrefine",
+            "restreg", "temporal", "tolerance",
+            "roottranslation", "helpertranslation",
+            "exclude_repaired", "datarevision",
+        )
+    }
+
+    log("FINGERPRINT PLACEMENT INPUTS")
+    key = digest(
+        VERSION, placement_cfg,
+        data["P"], data["W"], data["B"], data["parents"],
+        data["names"], data["topology"], data["repaired"],
+        data["sample_frames"], data["targets"],
+    )
+
+    directory = os.path.join(
+        hou.expandString(node.evalParm("cachedir")),
+        "v2", key,
+    )
+    os.makedirs(directory, exist_ok=True)
+
+    count = int(cfg["addbones"])
+    state = None
+    next_count = 0
+
+    # Load the highest reusable prefix directly.
+    for cached_count in range(count, -1, -1):
+        path = os.path.join(
+            directory, "placement_%04d.npz" % cached_count
+        )
+        if os.path.isfile(path):
+            state = read_npz(path)
+            next_count = cached_count + 1
+            progress.set(
+                0.05 + (upper - 0.05) * next_count / (count + 1),
+                "Reused placement with %d helpers" % cached_count,
+            )
+            break
+
+    neighbors = None
+    distances = None
+
+    if next_count <= count and count > 0:
+        log("BUILD PLACEMENT NEIGHBORHOODS START")
+        tree = cKDTree(data["P"])
+        distances, neighbors = tree.query(
+            data["P"],
+            k=min(24, len(data["P"])),
+            distance_upper_bound=float(cfg["radius"]),
+        )
+        if neighbors.ndim == 1:
+            neighbors = neighbors[:, None]
+            distances = distances[:, None]
+        log("BUILD PLACEMENT NEIGHBORHOODS DONE")
+
+    for k in range(next_count, count + 1):
+        low = 0.05 + (upper - 0.05) * k / (count + 1)
+        high = 0.05 + (upper - 0.05) * (k + 1) / (count + 1)
+
+        if k == 0:
+            q = np.zeros((
+                len(data["sample_frames"]),
+                data["original"], 6,
+            ))
+
+            for i, target in enumerate(data["targets"]):
+                q[i] = rigid_seed(
+                    data["P"], target,
+                    data["B"], data["parents"],
+                    cfg["roottranslation"],
+                )
+
+            state = {
+                "W": data["W"],
+                "B": data["B"],
+                "parents": data["parents"],
+                "names": np.asarray(data["names"]),
+                "selected": np.empty(0, dtype=int),
+                "q": q,
+            }
+
+            state = fit_samples(
+                data, state, cfg, cfg["previewiterations"],
+                progress, low, high, "Original rig",
+            )
+        else:
+            state = append_helper(
+                data, state, cfg, neighbors, distances
+            )
+
+            midpoint = low + 0.55 * (high - low)
+            refine = k % int(cfg["refineevery"]) == 0
+
+            state = fit_samples(
+                data, state, cfg, cfg["helperiterations"],
+                progress, low, midpoint if refine else high,
+                "Local fit: helper %d/%d" % (k, count),
+                helper_only=True,
+            )
+
+            if refine:
+                state = fit_samples(
+                    data, state, cfg, cfg["previewrefine"],
+                    progress, midpoint, high,
+                    "Whole-rig refinement: %d helpers" % k,
+                )
+
+        atomic_npz(
+            os.path.join(directory, "placement_%04d.npz" % k),
+            compressed=True,
+            **state
+        )
+
+    # Display refinement does not overwrite the placement prefix.
+    refined_path = os.path.join(
+        directory, "refined_%04d.npz" % count
+    )
+
+    if os.path.isfile(refined_path):
+        state = read_npz(refined_path)
+    else:
+        state = fit_samples(
+            data, state, cfg, cfg["previewrefine"],
+            progress, upper, upper + 0.05,
+            "Preview refinement",
+        )
+        atomic_npz(refined_path, compressed=True, **state)
+
+    return state, directory
+
+
+# ======================================================================
+# Build and save outputs
+# ======================================================================
+
+def build_output_geometry(data, state):
+    world_B = state["B"].copy()
+    world_B[:, :3, 3] *= data["scale"]
+    names = np.asarray(state["names"]).tolist()
+
+    started = time.perf_counter()
+    log("PACK CAPTURE WEIGHTS START | %d vertices | %d joints" % (
+        len(state["W"]), len(names)
+    ))
+
+    mesh = make_mesh(
+        data["capture"], state["W"], names, world_B
+    )
+
+    log("PACK CAPTURE WEIGHTS DONE | %.2fs" % (
+        time.perf_counter() - started
+    ))
+
+    started = time.perf_counter()
+    log("BUILD CAPTURE SKELETON START")
+    rig = make_rig(
+        names, world_B, state["parents"], data["original"]
+    )
+    log("BUILD CAPTURE SKELETON DONE | %.2fs" % (
+        time.perf_counter() - started
+    ))
+
+    return mesh, rig, world_B
+
+
+def publish(node, data, state, mesh, rig, world_B,
+            frames, G, errors, statuses, directory, mode):
+    path = os.path.join(
+        directory, "output_" + mode + "_" + uuid.uuid4().hex
+    )
+    os.makedirs(path)
+
+    log("PUBLISH START | " + path)
+
+    started = time.perf_counter()
+    log("SAVE REST GEOMETRY START")
+    mesh.saveToFile(os.path.join(path, "rest.bgeo.sc"))
+    log("SAVE REST GEOMETRY DONE | %.2fs" % (
+        time.perf_counter() - started
+    ))
+
+    started = time.perf_counter()
+    log("SAVE CAPTURE POSE START")
+    rig.saveToFile(os.path.join(path, "capture.bgeo.sc"))
+    log("SAVE CAPTURE POSE DONE | %.2fs" % (
+        time.perf_counter() - started
+    ))
+
+    log("SAVE ANIMATION ARRAYS START")
+    atomic_npz(
+        os.path.join(path, "clip.npz"),
+        G=G,
+        B=world_B,
+        W=state["W"],
+        P=data["world_P"],
+        errors=errors,
+        frames=np.asarray(frames, dtype=int),
+        parents=state["parents"],
+        status=np.asarray(statuses),
+        history=np.empty(0),
+        signature=np.asarray(signature(node)),
+        mode=np.asarray(mode),
+    )
+    log("SAVE ANIMATION ARRAYS DONE")
+
+    # Publish only after every required output file exists.
+    log("ACTIVATE NEW OUTPUT START")
+    node.setUserData("v2b_bake", path)
+    CACHE.pop(node.sessionId(), None)
+    node.parm("revision").set(node.evalParm("revision") + 1)
+
+    report = (
+        "%s: %d frames, %d original + %d helpers. "
+        "RMS %.6g; max %.6g; %d frames at evaluation limit."
+        % (
+            mode.upper(), len(frames),
+            data["original"],
+            len(state["B"]) - data["original"],
+            np.sqrt(np.mean(errors ** 2)),
+            np.max(errors),
+            np.count_nonzero(np.asarray(statuses) == 0),
+        )
+    )
+    node.parm("report").set(report)
+
+    log("ACTIVATE NEW OUTPUT DONE")
+    log(report)
+    log("PUBLISH DONE | " + path)
+
+
+# ======================================================================
+# Final per-frame bake with resumable checkpoints
+# ======================================================================
+
+def final_frames(data, state, cfg, directory, progress):
+    ids = fit_ids(state["W"], cfg["fitpoints"])
+    mask = active_channels(
+        state["parents"], data["original"],
+        cfg["roottranslation"], cfg["helpertranslation"],
+    )
+
+    log("PRECOMPUTE FINAL MODELS START")
+    fitted = FastModel(
+        data["P"][ids], state["W"][ids],
+        state["B"], state["parents"], mask,
+    )
+    complete = FastModel(
+        data["P"], state["W"],
+        state["B"], state["parents"],
+    )
+    log("PRECOMPUTE FINAL MODELS DONE")
+
+    final_key = digest(
+        VERSION,
+        state["W"], state["B"], state["parents"],
+        state["q"], data["sample_frames"],
+        {
+            key: cfg[key] for key in (
+                "fitpoints", "iterations", "restreg", "temporal",
+                "tolerance", "roottranslation",
+                "helpertranslation", "datarevision",
+            )
+        },
+    )
+
+    frame_dir = os.path.join(directory, "frames", final_key)
+    os.makedirs(frame_dir, exist_ok=True)
+
+    previous = np.zeros((len(state["B"]), 6))
+    chain = final_key
+
+    Gs = []
+    errors = []
+    statuses = []
+    frames = data["frames"]
+
+    solved_durations = []
+
+    for i, frame in enumerate(frames):
+        frame_started = time.perf_counter()
+
+        progress.set(
+            0.35 + 0.62 * i / len(frames),
+            "Final bake | frame %s | %d/%d" %
+            (frame, i + 1, len(frames)),
+        )
+
+        target = read_target(data, frame)
+
+        # Temporal dependencies are part of the cache chain.
+        chain = digest(chain, int(frame), target)
+        path = os.path.join(
+            frame_dir, "%06d_%s.npz" % (i, chain)
+        )
+
+        if os.path.isfile(path):
+            cached = read_npz(path)
+            q = cached["q"]
+            world_G = cached["G"]
+            error = cached["error"]
+            status = int(cached["status"])
+
+            log("FRAME %s REUSED FROM CHECKPOINT" % frame)
+        else:
+            nearest = int(np.argmin(
+                np.abs(data["sample_frames"] - frame)
+            ))
+            preview_seed = state["q"][nearest].copy()
+
+            if i == 0:
+                seed = preview_seed
+            else:
+                _, p0 = fitted.evaluate(previous)
+                e0 = np.sum((p0 - target[ids]) ** 2)
+
+                _, p1 = fitted.evaluate(preview_seed)
+                e1 = np.sum((p1 - target[ids]) ** 2)
+
+                seed = previous.copy() if e0 <= e1 else preview_seed
+
+            q, status, evaluations = solve_pose(
+                fitted, target[ids],
+                seed, previous, cfg,
+                cfg["iterations"], progress.pulse,
+            )
+
+            log("FULL-MESH ERROR START | frame %s" % frame)
+            G, predicted = complete.evaluate(q)
+
+            world_G = G.copy()
+            world_G[:, :3, 3] *= data["scale"]
+            error = (
+                np.linalg.norm(predicted - target, axis=1)
+                * data["scale"]
+            )
+
+            log("FULL-MESH ERROR DONE | RMS %.6g | max %.6g" % (
+                np.sqrt(np.mean(error ** 2)),
+                np.max(error),
+            ))
+
+            atomic_npz(
+                path,
+                q=q,
+                G=world_G,
+                error=error,
+                status=np.asarray(status),
+            )
+
+            duration = time.perf_counter() - frame_started
+            solved_durations.append(duration)
+
+            log("FRAME %s SAVED | %.2fs | %d evaluations" % (
+                frame, duration, evaluations
+            ))
+
+            if len(solved_durations) >= 3:
+                average = float(np.mean(solved_durations[-10:]))
+                remaining = len(frames) - i - 1
+
+                log(
+                    "ROUGH REMAINING SOLVE TIME: %.1f min "
+                    "(recent frames; excludes final publishing)"
+                    % (average * remaining / 60.0)
+                )
+
+        previous = q.copy()
+        Gs.append(world_G)
+        errors.append(error)
+        statuses.append(status)
+
+    log("ASSEMBLE COMPLETED ANIMATION ARRAYS")
+    return (
+        np.asarray(Gs),
+        np.asarray(errors),
+        np.asarray(statuses),
+    )
+
+
+# ======================================================================
+# Main actions
+# ======================================================================
+
+def run_v2(node, full):
+    global _RUN_STARTED
+    _RUN_STARTED = time.perf_counter()
+
+    mode_label = "FINAL BAKE" if full else "PREVIEW"
+    log("========== START %s ==========" % mode_label)
+    log("Node: " + node.path())
+
+    cfg = {key: node.evalParm(key) for key in SOLVE_KEYS}
+
+    for key in (
+        "previewiterations", "helperiterations",
+        "previewrefine", "refineevery",
+    ):
+        if int(cfg[key]) < 1:
+            raise ValueError("%s must be at least 1." % key)
+
+    if int(cfg["previewpoints"]) < 0:
+        raise ValueError("Preview vertex count cannot be negative.")
+
+    log("Frames %s-%s | helpers %s | preview samples %s" % (
+        cfg["start"], cfg["end"],
+        cfg["addbones"], cfg["placementframes"],
+    ))
+
+    with hou.InterruptableOperation(
+        "V2B V2 " + mode_label,
+        long_operation_name="Preparing",
+        open_interrupt_dialog=True,
+    ) as operation:
+        progress = Progress(operation)
+        data = prepare_data(node, cfg, progress)
+
+        upper = 0.23 if full else 0.73
+        state, directory = placement_cache(
+            node, data, cfg, progress, upper
+        )
+
+        progress.set(
+            0.30 if full else 0.80,
+            "Building rest geometry and capture pose",
+        )
+
+        # Detect packing/output-construction failures before a long bake.
+        mesh, rig, world_B = build_output_geometry(data, state)
+
+        if full:
+            G, errors, statuses = final_frames(
+                data, state, cfg, directory, progress
+            )
+            frames = data["frames"]
+            mode = "final"
+        else:
+            log("BUILD PREVIEW ANIMATION MATRICES START")
+            model = FastModel(
+                data["P"], state["W"],
+                state["B"], state["parents"],
+            )
+
+            matrices = []
+            for q in state["q"]:
+                progress.pulse()
+                G, _ = model.evaluate(q)
+                world_G = G.copy()
+                world_G[:, :3, 3] *= data["scale"]
+                matrices.append(world_G)
+
+            G = np.asarray(matrices)
+            errors = state["err"] * data["scale"]
+            statuses = state["status"]
+            frames = data["sample_frames"]
+            mode = "preview"
+            log("BUILD PREVIEW ANIMATION MATRICES DONE")
+
+        progress.set(0.97, "Saving and publishing completed outputs")
+
+        publish(
+            node, data, state,
+            mesh, rig, world_B,
+            frames, G, errors, statuses,
+            directory, mode,
+        )
+
+        progress.set(1.0, "Complete")
+
+    log("========== COMPLETE %s | %.2fs ==========" % (
+        mode_label, time.perf_counter() - _RUN_STARTED
+    ))
+
+
+def button(node, full=True):
+    try:
+        run_v2(node, bool(full))
+    except hou.OperationInterrupted:
+        log(
+            "CANCELLED. Completed V2 placement/frame checkpoints retained."
+        )
+        hou.ui.displayMessage(
+            "Stopped.\n\n"
+            "Completed placement steps and final-bake frames were "
+            "checkpointed. Run the same action again to reuse them.\n\n"
+            "The last published output is retained."
+        )
+    except Exception:
+        import traceback
+        message = traceback.format_exc()
+        log("FAILED")
+        print(message, flush=True)
+        hou.ui.displayMessage(
+            "V2 solve failed. Completed checkpoints are retained.",
+            details=message,
+            severity=hou.severityType.Error,
+        )
+
+
+# ======================================================================
+# Numerical checks run before installation
+# ======================================================================
+
+def self_test():
+    rng = np.random.default_rng(412)
+    P = rng.normal(size=(28, 3)) * 0.2
+
+    B = np.repeat(np.eye(4)[None], 3, axis=0)
+    B[1, :3, 3] = [0.3, 0.0, 0.0]
+    B[2, :3, 3] = [0.55, 0.1, 0.0]
+    parents = np.array([-1, 0, 1])
+
+    W = rng.uniform(0.1, 1.0, (len(P), 3))
+    W /= W.sum(axis=1, keepdims=True)
+
+    mask = active_channels(parents, 2, True, True)
+    model = FastModel(P, W, B, parents, mask)
+
+    q = rng.normal(size=(3, 6)) * 0.15
+    q[~mask] = 0.0
+
+    _, rest = model.evaluate(np.zeros_like(q))
+    if not np.allclose(rest, P, atol=1e-11):
+        raise RuntimeError("V2 rest reconstruction test failed.")
+
+    analytic = model.jacobian(q).toarray()
+    numeric = np.zeros_like(analytic)
+    eps = 1e-6
+
+    for column, (j, channel) in enumerate(np.argwhere(mask)):
+        plus = q.copy()
+        minus = q.copy()
+        plus[j, channel] += eps
+        minus[j, channel] -= eps
+
+        _, a = model.evaluate(plus)
+        a = a.copy()
+        _, b = model.evaluate(minus)
+
+        numeric[:, column] = ((a - b) / (2.0 * eps)).ravel()
+
+    difference = float(np.max(np.abs(analytic - numeric)))
+
+    if difference > 2e-5:
+        raise RuntimeError(
+            "V2 analytic derivative test failed: %.8g" % difference
+        )
+
+    _, target = model.evaluate(q)
+    target = target.copy()
+
+    cfg = {
+        "restreg": 0.0,
+        "temporal": 0.0,
+        "tolerance": 1e-10,
+    }
+
+    solved, _, _ = solve_pose(
+        model, target,
+        q * 0.8, np.zeros_like(q),
+        cfg, 100, lambda: None,
+        verbose=False,
+    )
+
+    _, reconstructed = model.evaluate(solved)
+    error = float(np.max(np.abs(reconstructed - target)))
+
+    if error > 2e-5:
+        raise RuntimeError(
+            "V2 known-motion recovery test failed: %.8g" % error
+        )
+
+    log(
+        "NUMERICAL CHECKS PASSED | derivative difference %.8g | "
+        "reconstruction error %.8g" % (difference, error)
+    )
+
+
+
+# ------------------------------------------------------------
+# V3 native-placement integration
+# ------------------------------------------------------------
+
+import os
+import json
+import numpy as np
+from scipy.spatial import cKDTree
+from scipy.sparse import csr_matrix
+from scipy.sparse.csgraph import dijkstra
+
+_V3_previous_signature = signature
+_V3_previous_build_geometry = build_output_geometry
+
+VERSION = str(VERSION) + "-native-placement-v3"
+CACHE = {}
+
+
+def _v3_native(node):
+    native = node.node("LABS_PLACEMENT")
+    if native is None:
+        raise ValueError("LABS_PLACEMENT is missing.")
+    return native
+
+
+def signature(node):
+    # Include native placement settings and stored strokes.
+    native = _v3_native(node)
+    settings = [(p.name(), p.rawValue()) for p in native.parms()]
+    return json.dumps(
+        [
+            _V3_previous_signature(node),
+            settings,
+            bool(node.evalParm("v3_geodesic")),
+        ],
+        sort_keys=True,
+        default=str,
+    )
+
+
+def _v3_counts(node, frame):
+    native = _v3_native(node)
+    paths = ("switch2", "OUT_DRAWN_BONES", "OUT_USERINPUT_BONES")
+    counts = []
+    for path in paths:
+        branch = native.node(path)
+        if branch is None:
+            raise ValueError("Missing Labs placement branch: " + path)
+        counts.append(len(branch.geometryAtFrame(float(frame)).points()))
+    return counts
+
+
+def _v3_roles(counts):
+    return np.concatenate([
+        np.full(count, kind, dtype=np.int32)
+        for kind, count in enumerate(counts, 1)
+    ])
+
+
+def _v3_read_guides(node, data):
+    frame = float(node.evalParm("restframe"))
+    log("NATIVE PLACEMENT START | evaluating Labs placement branches")
+
+    # Projection from the animated capture frame to the supplied rest
+    # mesh requires matching primitive/point correspondence.
+    target = data["target_node"].geometryAtFrame(frame)
+    if (
+        len(target.points()) != len(data["P"])
+        or topology(target) != data["topology"]
+    ):
+        raise ValueError(
+            "Target topology at Rest Input Frame does not match the rest mesh."
+        )
+
+    ids = data.get("point_ids")
+    if ids is not None:
+        attr = target.findPointAttrib("id")
+        if attr is None or tuple(target.pointIntAttribValues("id")) != tuple(ids):
+            raise ValueError("Target point ID order differs at Rest Input Frame.")
+
+    counts = _v3_counts(node, frame)
+    guide_geo = node.node("V3_GUIDES_REST").geometryAtFrame(frame)
+    centers = positions(guide_geo) / float(data["scale"])
+
+    if len(centers) != sum(counts):
+        raise ValueError(
+            "Labs changed point count between its placement branches and "
+            "OUT_ANIMATEDPOINTS. Expected %d guides, received %d."
+            % (sum(counts), len(centers))
+        )
+
+    valid = guide_geo.findPointAttrib("v3_mapping_valid")
+    if valid is None or not all(
+        guide_geo.pointIntAttribValues("v3_mapping_valid")
+    ):
+        raise ValueError("Could not map every Labs guide onto the rest mesh.")
+
+    if not np.isfinite(centers).all():
+        raise ValueError("Native placement produced non-finite positions.")
+
+    kinds = _v3_roles(counts)
+
+    log(
+        "NATIVE PLACEMENT DONE | %d automatic + %d drawn + %d supplied"
+        % tuple(counts)
+    )
+
+    if len(centers) > 1:
+        close_pairs = cKDTree(centers).query_pairs(1e-6)
+        if close_pairs:
+            log(
+                "PLACEMENT NOTE | %d nearly coincident guide pairs; "
+                "kept as authored. Separate them if the fit is unstable."
+                % len(close_pairs)
+            )
+
+    return centers, kinds
+
+
+def _v3_mesh_graph(data):
+    """Rest-mesh edge graph; duplicate polygon edges retain minimum length."""
+    P = data["P"]
+    edges = {}
+
+    for prim in data["capture"].prims():
+        if prim.type() != hou.primType.Polygon:
+            continue
+
+        ids = [v.point().number() for v in prim.vertices()]
+        if len(ids) < 2:
+            continue
+
+        pairs = list(zip(ids[:-1], ids[1:]))
+        if prim.isClosed() and len(ids) > 2:
+            pairs.append((ids[-1], ids[0]))
+
+        for a, b in pairs:
+            if a == b:
+                continue
+            key = (min(a, b), max(a, b))
+            length = max(float(np.linalg.norm(P[a] - P[b])), 1e-12)
+            edges[key] = min(edges.get(key, length), length)
+
+    if not edges:
+        return None
+
+    rows, cols, values = [], [], []
+    for (a, b), length in edges.items():
+        rows.extend((a, b))
+        cols.extend((b, a))
+        values.extend((length, length))
+
+    return csr_matrix(
+        (values, (rows, cols)),
+        shape=(len(P), len(P)),
+    )
+
+
+def _v3_extend_state(data, baseline, centers, kinds, cfg, geodesic, progress):
+    P = data["P"]
+    original_W = np.asarray(data["W"], dtype=float)
+    original_B = np.asarray(data["B"], dtype=float)
+    original_count = len(original_B)
+    helper_count = len(centers)
+
+    if helper_count == 0:
+        state = dict(baseline)
+        state["kinds"] = kinds
+        return state
+
+    radius = float(cfg["radius"])
+    share = float(cfg["share"])
+    if radius <= 0 or not 0 < share < 1:
+        raise ValueError("Helper radius must be positive; weight share must be 0–1.")
+
+    log("HELPER WEIGHTS START | allocating all helpers together")
+    _, anchors = cKDTree(P).query(centers)
+    anchors = np.asarray(anchors, dtype=np.int32)
+
+    # Parent choice comes from the original painted weights.
+    donors = np.argmax(original_W[anchors], axis=1).astype(np.int32)
+
+    graph = _v3_mesh_graph(data) if geodesic else None
+    if geodesic and graph is None:
+        log("WEIGHT NOTE | no polygon edges; using spatial distance")
+
+    kernels = np.zeros((len(P), helper_count), dtype=float)
+
+    for h, anchor in enumerate(anchors):
+        progress.pulse()
+
+        if graph is not None:
+            distance = dijkstra(
+                graph,
+                directed=False,
+                indices=int(anchor),
+                limit=radius,
+            )
+        else:
+            distance = np.linalg.norm(P - P[int(anchor)], axis=1)
+
+        t = np.clip(distance / radius, 0.0, 1.0)
+        kernels[:, h] = (1.0 - t * t) ** 2
+
+        log(
+            "HELPER %d/%d | %s | parent %s | anchor %d | support %d"
+            % (
+                h + 1,
+                helper_count,
+                {1: "automatic", 2: "drawn", 3: "supplied"}[int(kinds[h])],
+                data["names"][int(donors[h])],
+                anchor,
+                np.count_nonzero(kernels[:, h]),
+            )
+        )
+
+    W = np.zeros((len(P), original_count + helper_count), dtype=float)
+    W[:, :original_count] = original_W
+
+    # Helpers sharing one donor compete for one bounded allocation.
+    # They do not repeatedly drain that donor in placement order.
+    for donor in np.unique(donors):
+        hs = np.flatnonzero(donors == donor)
+        K = kernels[:, hs]
+        denominator = np.maximum(K.sum(axis=1), 1.0)
+
+        extra = (
+            original_W[:, int(donor), None]
+            * share
+            * K
+            / denominator[:, None]
+        )
+
+        W[:, original_count + hs] = extra
+        W[:, int(donor)] -= extra.sum(axis=1)
+
+    if np.min(W) < -1e-10:
+        raise ValueError("Negative helper weights were generated.")
+    W = np.maximum(W, 0.0)
+
+    if not np.allclose(W.sum(axis=1), 1.0, atol=1e-8):
+        raise ValueError("Helper weight normalization check failed.")
+
+    if np.any(W[:, original_count:].sum(axis=0) <= 1e-12):
+        raise ValueError("At least one helper has no effective capture influence.")
+
+    helper_B = original_B[donors].copy()
+    helper_B[:, :3, 3] = centers
+    B = np.concatenate((original_B, helper_B), axis=0)
+
+    parents = np.concatenate((
+        np.asarray(data["parents"], dtype=np.int32),
+        donors,
+    ))
+
+    names = list(data["names"])
+    used = set(names)
+    counters = {1: 0, 2: 0, 3: 0}
+    labels = {1: "auto", 2: "drawn", 3: "supplied"}
+
+    for kind in kinds:
+        kind = int(kind)
+        counters[kind] += 1
+        name = "v3_%s_%03d" % (labels[kind], counters[kind])
+        while name in used:
+            name += "_"
+        used.add(name)
+        names.append(name)
+
+    q = np.pad(
+        np.asarray(baseline["q"]),
+        ((0, 0), (0, helper_count), (0, 0)),
+    )
+
+    log("HELPER WEIGHTS DONE | normalized; original hierarchy preserved")
+
+    return dict(
+        W=W,
+        B=B,
+        parents=parents,
+        names=names,
+        selected=anchors,
+        q=q,
+        kinds=kinds,
+    )
+
+
+def _v3_save_state(path, state):
+    fields = {}
+    for key in (
+        "W", "B", "parents", "names", "selected",
+        "q", "err", "status", "kinds"
+    ):
+        if key in state:
+            fields[key] = np.asarray(state[key])
+    atomic_npz(path, **fields)
+
+
+def _v3_load_state(path):
+    state = dict(read_npz(path))
+    state["names"] = state["names"].tolist()
+    return state
+
+
+def placement_cache(node, data, cfg, progress, upper):
+    centers, kinds = _v3_read_guides(node, data)
+
+    relevant = {
+        k: cfg[k]
+        for k in (
+            "radius", "share", "previewpoints", "previewiterations",
+            "previewrefine", "tolerance", "restreg", "temporal",
+            "roottranslation", "helpertranslation", "datarevision"
+        )
+    }
+    relevant["geodesic"] = bool(node.evalParm("v3_geodesic"))
+
+    # Rest geometry, weights and sampled animation are part of the key.
+    # Editing a guide or drawing a stroke changes the layout key.
+    base_key = digest(
+        VERSION,
+        data["P"], data["W"], data["B"], data["parents"],
+        data["names"], data["topology"],
+        data["sample_frames"], data["targets"],
+        relevant,
+    )
+    layout_key = digest(base_key, centers, kinds)
+
+    root = os.path.join(
+        hou.expandString(node.evalParm("cachedir")),
+        "v3_native",
+        base_key,
+    )
+    directory = os.path.join(root, layout_key)
+    os.makedirs(directory, exist_ok=True)
+
+    finished = os.path.join(directory, "placement.npz")
+    if os.path.isfile(finished):
+        log("PLACEMENT CACHE HIT | unchanged guides and sampled animation")
+        progress.set(upper, "Loaded native placement fit")
+        return _v3_load_state(finished), directory
+
+    baseline_path = os.path.join(root, "original_rig.npz")
+    midpoint = max(0.10, upper * 0.50)
+
+    if os.path.isfile(baseline_path):
+        log("ORIGINAL RIG CACHE HIT")
+        baseline = _v3_load_state(baseline_path)
+    else:
+        log("ORIGINAL RIG FIT START")
+
+        q = np.stack([
+            rigid_seed(
+                data["P"],
+                target,
+                data["B"],
+                data["parents"],
+                bool(cfg["roottranslation"]),
+            )
+            for target in data["targets"]
+        ])
+
+        baseline = dict(
+            W=data["W"].copy(),
+            B=data["B"].copy(),
+            parents=np.asarray(data["parents"], dtype=np.int32),
+            names=list(data["names"]),
+            selected=np.empty(0, dtype=np.int32),
+            q=q,
+            kinds=np.empty(0, dtype=np.int32),
+        )
+
+        baseline = fit_samples(
+            data, baseline, cfg,
+            int(cfg["previewiterations"]),
+            progress, 0.08, midpoint,
+            "Original rig",
+        )
+        _v3_save_state(baseline_path, baseline)
+
+    state = _v3_extend_state(
+        data, baseline, centers, kinds, cfg,
+        relevant["geodesic"], progress,
+    )
+
+    if len(centers):
+        log("COMBINED RIG FIT START | originals and helpers")
+
+        state = fit_samples(
+            data, state, cfg,
+            max(1, int(cfg["previewrefine"])),
+            progress, midpoint, upper,
+            "Native placement refinement",
+        )
+        state["kinds"] = kinds
+    else:
+        progress.set(upper, "Original rig fit ready")
+
+    _v3_save_state(finished, state)
+    log("PLACEMENT FIT DONE | ready for preview or final frames")
+    return state, directory
+
+
+def build_output_geometry(data, state):
+    mesh, rig, world_B = _V3_previous_build_geometry(data, state)
+
+    count = int(data["original"])
+    roles = np.concatenate((
+        np.zeros(count, dtype=np.int32),
+        np.asarray(state.get("kinds", []), dtype=np.int32),
+    ))
+    if len(roles) != len(rig.points()):
+        raise ValueError("Output skeleton/helper role count mismatch.")
+
+    colors = (
+        (0.15, 0.45, 1.00),  # Original
+        (1.00, 0.35, 0.03),  # Automatic
+        (0.15, 1.00, 0.30),  # Drawn
+        (0.75, 0.25, 1.00),  # Supplied
+    )
+
+    role_attr = rig.findPointAttrib("v3_kind")
+    if role_attr is None:
+        role_attr = rig.addAttrib(hou.attribType.Point, "v3_kind", 0)
+
+    cd = rig.findPointAttrib("Cd")
+    if cd is None:
+        cd = rig.addAttrib(hou.attribType.Point, "Cd", (1.0, 1.0, 1.0))
+
+    groups = {
+        i: rig.createPointGroup(name)
+        for i, name in enumerate((
+            "v3_original", "v3_automatic", "v3_drawn", "v3_supplied"
+        ))
+    }
+
+    for point, role in zip(rig.points(), roles):
+        role = int(role)
+        point.setAttribValue(role_attr, role)
+        point.setAttribValue(cd, colors[role])
+        groups[role].add(point)
+
+    return mesh, rig, world_B
+
+
+def v3_open(node, draw=False):
+    native = _v3_native(node)
+    hou.setFrame(float(node.evalParm("restframe")))
+    native.setCurrent(True, clear_all_selected=True)
+    native.setDisplayFlag(True)
+
+    viewer = hou.ui.paneTabOfType(hou.paneTabType.SceneViewer)
+    if viewer is not None:
+        viewer.setPwd(node)
+        native.setCurrent(True, clear_all_selected=True)
+        if draw:
+            viewer.enterCurrentNodeState()
+
+    log("PLACEMENT EDITOR | " + native.path())
+
+
+def v3_show_placement(node):
+    preview = node.node("V3_VIEW_PLACEMENT")
+    preview.setDisplayFlag(True)
+    preview.setCurrent(True, clear_all_selected=True)
+
+    viewer = hou.ui.paneTabOfType(hou.paneTabType.SceneViewer)
+    if viewer is not None:
+        viewer.setPwd(node)
+
+
+def v3_guide_cook(sop):
+    # This is a display-only branch, never an export output.
+    owner = sop.parent()
+    geo = sop.geometry()  # Python SOP starts with a copy of input zero.
+
+    cd = geo.findPointAttrib("Cd")
+    if cd is None:
+        cd = geo.addAttrib(hou.attribType.Point, "Cd", (0.25, 0.25, 0.25))
+    geo.setPointFloatAttribValues(
+        "Cd", (0.25, 0.25, 0.25) * len(geo.points())
+    )
+
+    rest_positions = positions(geo)
+    scale = float(np.linalg.norm(np.ptp(rest_positions, axis=0)))
+    size = max(scale * float(owner.evalParm("v3_markersize")), 1e-8)
+
+    guides = sop.inputs()[1].geometry()
+    original = sop.inputs()[2].geometry()
+    kinds = _v3_roles(_v3_counts(owner, owner.evalParm("restframe")))
+
+    if len(kinds) != len(guides.points()):
+        raise hou.NodeError("Labs guide count mismatch.")
+
+    palette = {
+        0: (0.15, 0.45, 1.00),
+        1: (1.00, 0.35, 0.03),
+        2: (0.15, 1.00, 0.30),
+        3: (0.75, 0.25, 1.00),
+    }
+
+    def cross(center, color):
+        for axis in range(3):
+            a = list(center)
+            b = list(center)
+            a[axis] -= size
+            b[axis] += size
+
+            pa = geo.createPoint()
+            pb = geo.createPoint()
+            pa.setPosition(a)
+            pb.setPosition(b)
+            pa.setAttribValue(cd, color)
+            pb.setAttribValue(cd, color)
+
+            line = geo.createPolygon()
+            line.setIsClosed(False)
+            line.addVertex(pa)
+            line.addVertex(pb)
+
+    for point in original.points():
+        cross(point.position(), palette[0])
+    for point, kind in zip(guides.points(), kinds):
+        cross(point.position(), palette[int(kind)])
+
+
+
+# V3 before/after error visualization.
+# Display-only branch: the three export outputs are unchanged.
+
+import os
+import numpy as np
+
+_V3EV_previous_fit_samples = fit_samples
+_V3EV_previous_placement_cache = placement_cache
+_V3EV_previous_final_frames = final_frames
+_V3EV_file_cache = {}
+_V3EV_last_display = None
+
+
+def _v3ev_root(node):
+    path = os.path.join(
+        hou.expandString(node.evalParm("cachedir")),
+        "v3_error_views",
+    )
+    os.makedirs(path, exist_ok=True)
+    return path
+
+
+def _v3ev_read(path):
+    stat = os.stat(path)
+    key = (path, stat.st_mtime_ns, stat.st_size)
+    if key not in _V3EV_file_cache:
+        with np.load(path, allow_pickle=False) as archive:
+            result = {
+                name: archive[name].copy()
+                for name in archive.files
+            }
+        _V3EV_file_cache.clear()
+        _V3EV_file_cache[key] = result
+    return _V3EV_file_cache[key]
+
+
+def _v3ev_write(node, data, before, after=None, label="Original-only"):
+    before = np.asarray(before, dtype=float)
+    frames = np.asarray(data["sample_frames"], dtype=int)
+    expected = (len(frames), len(data["P"]))
+
+    if before.shape != expected:
+        raise ValueError(
+            "Baseline error shape %s does not match %s."
+            % (before.shape, expected)
+        )
+
+    if after is None:
+        after = np.empty((0, expected[1]), dtype=float)
+    else:
+        after = np.asarray(after, dtype=float)
+        if after.shape != expected:
+            raise ValueError(
+                "After error shape %s does not match %s."
+                % (after.shape, expected)
+            )
+
+    if (
+        not np.isfinite(before).all()
+        or not np.isfinite(after).all()
+    ):
+        raise ValueError("Error preview contains non-finite values.")
+
+    current_signature = signature(node)
+    key = digest(
+        current_signature, frames, before, after,
+        data["P"], label,
+    )
+    path = os.path.join(_v3ev_root(node), key + ".npz")
+
+    atomic_npz(
+        path,
+        frames=frames,
+        before=before,
+        after=after,
+        signature=np.asarray(current_signature),
+        label=np.asarray(label),
+    )
+
+    node.setUserData("v3_error_view_file", path)
+    refresh = node.parm("v3err_refresh")
+    if refresh is not None:
+        refresh.set(refresh.evalAsInt() + 1)
+
+    log(
+        "ERROR PREVIEW READY | %s | %d samples | %d vertices"
+        % (label, expected[0], expected[1])
+    )
+
+
+def fit_samples(
+    data, state, cfg, iterations, progress,
+    low, high, label, helper_only=False
+):
+    # Reuse original-only fits between the dedicated baseline button
+    # and the normal preview pipeline.
+    original_only = (
+        len(state["B"]) == int(data["original"])
+        and not helper_only
+    )
+
+    if not original_only:
+        return _V3EV_previous_fit_samples(
+            data, state, cfg, iterations, progress,
+            low, high, label, helper_only=helper_only,
+        )
+
+    cache_settings = {
+        name: cfg[name]
+        for name in (
+            "previewpoints", "tolerance", "restreg",
+            "temporal", "roottranslation", "helpertranslation",
+        )
+    }
+
+    key = digest(
+        VERSION, "original-only-fit",
+        data["P"], data["targets"], data["sample_frames"],
+        state["W"], state["B"], state["parents"],
+        state["q"], int(iterations), cache_settings,
+    )
+
+    directory = os.path.join(
+        hou.expandString(cfg["cachedir"])
+        if "cachedir" in cfg
+        else hou.expandString("$HIP/v2b_cache"),
+        "v3_original_preview_cache",
+    )
+    os.makedirs(directory, exist_ok=True)
+    path = os.path.join(directory, key + ".npz")
+
+    if os.path.isfile(path):
+        cached = _v3ev_read(path)
+        result = dict(state)
+        for name in ("q", "err", "status"):
+            result[name] = cached[name].copy()
+
+        log("ORIGINAL-ONLY FIT CACHE HIT")
+        progress.set(high, "Original-only fit loaded")
+        return result
+
+    result = _V3EV_previous_fit_samples(
+        data, state, cfg, iterations, progress,
+        low, high, label, helper_only=helper_only,
+    )
+
+    atomic_npz(
+        path,
+        q=np.asarray(result["q"]),
+        err=np.asarray(result["err"]),
+        status=np.asarray(result["status"]),
+    )
+    return result
+
+
+def _v3ev_baseline_from_directory(directory):
+    # V3 stores original_rig.npz beside the layout directories.
+    path = os.path.join(
+        os.path.dirname(directory),
+        "original_rig.npz",
+    )
+    if not os.path.isfile(path):
+        raise ValueError(
+            "Original-only comparison cache is missing: " + path
+        )
+    return np.asarray(_v3ev_read(path)["err"], dtype=float)
+
+
+def placement_cache(node, data, cfg, progress, upper):
+    state, directory = _V3EV_previous_placement_cache(
+        node, data, cfg, progress, upper
+    )
+
+    scale = float(data["scale"])
+    before = _v3ev_baseline_from_directory(directory) * scale
+    after = np.asarray(state["err"], dtype=float) * scale
+
+    _v3ev_write(
+        node, data, before, after,
+        label="Preview fit comparison",
+    )
+    return state, directory
+
+
+def final_frames(data, state, cfg, directory, progress):
+    result = _V3EV_previous_final_frames(
+        data, state, cfg, directory, progress
+    )
+
+    # V2 returns world-space transforms, scene-unit errors and statuses.
+    G, errors, statuses = result
+
+    # Compare final results only at the same frames as the baseline.
+    frames = np.asarray(data["frames"], dtype=int)
+    samples = np.asarray(data["sample_frames"], dtype=int)
+    lookup = {int(frame): i for i, frame in enumerate(frames)}
+    indices = [lookup[int(frame)] for frame in samples]
+
+    node = data["target_node"].parent()
+    if node.userData("v3_error_views_installed"):
+        before = (
+            _v3ev_baseline_from_directory(directory)
+            * float(data["scale"])
+        )
+        after = np.asarray(errors, dtype=float)[indices]
+
+        _v3ev_write(
+            node, data, before, after,
+            label="Final fit comparison at baseline sample frames",
+        )
+
+    return G, errors, statuses
+
+
+def v3ev_build_original(node):
+    global _RUN_STARTED
+    _RUN_STARTED = time.perf_counter()
+
+    try:
+        cfg = {name: node.evalParm(name) for name in SOLVE_KEYS}
+        cfg["cachedir"] = node.evalParm("cachedir")
+
+        with hou.InterruptableOperation(
+            "Original-bones error preview",
+            open_interrupt_dialog=True,
+        ) as operation:
+            progress = Progress(operation)
+            data = prepare_data(node, cfg, progress)
+
+            q = np.stack([
+                rigid_seed(
+                    data["P"],
+                    target,
+                    data["B"],
+                    data["parents"],
+                    bool(cfg["roottranslation"]),
+                )
+                for target in data["targets"]
+            ])
+
+            state = dict(
+                W=data["W"].copy(),
+                B=data["B"].copy(),
+                parents=np.asarray(data["parents"], dtype=np.int32),
+                names=list(data["names"]),
+                selected=np.empty(0, dtype=np.int32),
+                q=q,
+                kinds=np.empty(0, dtype=np.int32),
+            )
+
+            log("ORIGINAL-ONLY PREVIEW START | no helper placement")
+
+            state = fit_samples(
+                data, state, cfg,
+                int(cfg["previewiterations"]),
+                progress, 0.10, 0.95,
+                "Original-only error preview",
+            )
+
+            _v3ev_write(
+                node, data,
+                np.asarray(state["err"]) * float(data["scale"]),
+                label="Original-only fit",
+            )
+
+            progress.set(1.0, "Original-only error preview ready")
+
+        node.parm("v3err_mode").set(1)
+        v3ev_show(node)
+
+    except hou.OperationInterrupted:
+        log("ORIGINAL-ONLY PREVIEW INTERRUPTED")
+    except Exception:
+        import traceback
+        details = traceback.format_exc()
+        print(details, flush=True)
+        hou.ui.displayMessage(
+            "Original-only preview failed.",
+            details=details,
+            severity=hou.severityType.Error,
+        )
+
+
+def v3ev_show(node):
+    sop = node.node("V3_ERROR_COMPARE")
+    if sop is None:
+        raise ValueError("V3_ERROR_COMPARE is missing.")
+
+    sop.setDisplayFlag(True)
+
+    viewer = hou.ui.paneTabOfType(hou.paneTabType.SceneViewer)
+    if viewer is not None:
+        viewer.setPwd(node)
+
+
+def v3ev_cook(sop):
+    global _V3EV_last_display
+
+    node = sop.parent()
+    geo = sop.geometry()
+    mode = int(node.evalParm("v3err_mode"))
+
+    # Register refresh and visualization parameter dependencies.
+    node.evalParm("v3err_refresh")
+    method = int(node.evalParm("v3err_method"))
+    limit = float(node.evalParm("v3err_limit"))
+
+    if mode == 0:
+        return
+
+    if limit <= 0:
+        raise hou.NodeError("Error color scale must be greater than zero.")
+
+    path = node.userData("v3_error_view_file")
+    if not path or not os.path.isfile(path):
+        raise hou.NodeError(
+            "Run Build Original-Only Preview or Preview Solve first."
+        )
+
+    record = _v3ev_read(path)
+    saved_signature = str(record["signature"].item())
+
+    if saved_signature != signature(node):
+        raise hou.NodeError(
+            "Solve settings or placement changed. "
+            "Rebuild the original-only preview or run Preview Solve."
+        )
+
+    frames = record["frames"]
+    before = record["before"]
+    after = record["after"]
+    has_after = after.shape == before.shape
+
+    if mode in (2, 3) and not has_after:
+        raise hou.NodeError(
+            "No combined-rig result yet. Run Preview Solve or Final Bake."
+        )
+
+    if before.ndim != 2 or before.shape[1] != len(geo.points()):
+        raise hou.NodeError("Error data does not match the displayed rest mesh.")
+
+    if method == 0:
+        requested = float(hou.frame())
+        index = int(np.argmin(np.abs(frames - requested)))
+
+        b = before[index]
+        a = after[index] if has_after else None
+        description = (
+            "Requested frame %g; displaying solved sample %d"
+            % (requested, int(frames[index]))
+        )
+    elif method == 1:
+        b = np.mean(before, axis=0)
+        a = np.mean(after, axis=0) if has_after else None
+        description = "Mean point error across %d samples" % len(frames)
+    else:
+        b = np.max(before, axis=0)
+        a = np.max(after, axis=0) if has_after else None
+        description = "Maximum point error across %d samples" % len(frames)
+
+    def set_float_attribute(name, values):
+        attribute = geo.findPointAttrib(name)
+        if attribute is None:
+            geo.addAttrib(hou.attribType.Point, name, 0.0)
+        geo.setPointFloatAttribValues(
+            name, np.asarray(values, dtype=float).tolist()
+        )
+
+    set_float_attribute("v3_error_before", b)
+
+    if a is not None:
+        set_float_attribute("v3_error_after", a)
+        set_float_attribute("v3_error_improvement", b - a)
+
+    if mode in (1, 2):
+        error = b if mode == 1 else a
+        t = np.clip(error / limit, 0.0, 1.0)
+
+        # Same scale in Before and After: blue = zero, red = limit.
+        colors = np.column_stack((
+            t,
+            np.zeros_like(t),
+            1.0 - t,
+        ))
+
+        mode_label = "BEFORE" if mode == 1 else "AFTER"
+        stats = "mean %.6g | max %.6g" % (
+            float(np.mean(error)),
+            float(np.max(error)) if len(error) else 0.0,
+        )
+    else:
+        improvement = b - a
+        strength = np.clip(np.abs(improvement) / limit, 0.0, 1.0)
+
+        neutral = np.full((len(b), 3), 0.25)
+        destination = np.empty_like(neutral)
+        better = improvement >= 0
+        destination[better] = (0.05, 1.0, 0.15)
+        destination[~better] = (1.0, 0.05, 0.02)
+
+        colors = (
+            neutral * (1.0 - strength[:, None])
+            + destination * strength[:, None]
+        )
+
+        mode_label = "IMPROVEMENT"
+        stats = "green = lower error | red = higher error | gray = unchanged"
+
+    if geo.findPointAttrib("Cd") is None:
+        geo.addAttrib(hou.attribType.Point, "Cd", (0.0, 0.0, 1.0))
+    geo.setPointFloatAttribValues("Cd", colors.ravel().tolist())
+
+    label = str(record["label"].item())
+    information = "%s | %s | %s | %s" % (
+        mode_label, description, stats, label
+    )
+
+    if geo.findGlobalAttrib("v3_error_info") is None:
+        geo.addAttrib(hou.attribType.Global, "v3_error_info", "")
+    geo.setGlobalAttribValue("v3_error_info", information)
+
+    display_key = (path, information, limit)
+    if display_key != _V3EV_last_display:
+        print("[V3 ERROR VIEW] " + information, flush=True)
+        _V3EV_last_display = display_key
+
+
+
+# Hard helper budget and error-based candidate selection.
+
+import json
+import numpy as np
+from scipy.spatial import cKDTree
+from scipy.sparse.csgraph import dijkstra
+
+_V3MAX_previous_extend = _v3_extend_state
+_V3MAX_previous_placement_cache = placement_cache
+_V3MAX_previous_signature = signature
+_V3MAX_pool_cache = {}
+
+for _name in ("v3maxextra", "v3gainpercent", "v3rankpoints"):
+    if _name not in SOLVE_KEYS:
+        SOLVE_KEYS = tuple(SOLVE_KEYS) + (_name,)
+
+
+def signature(node):
+    return json.dumps([
+        _V3MAX_previous_signature(node),
+        int(node.evalParm("v3maxextra")),
+        float(node.evalParm("v3gainpercent")),
+        int(node.evalParm("v3rankpoints")),
+    ], sort_keys=True, default=str)
+
+
+def _v3max_pool(data, centers, cfg, geodesic, progress):
+    P = np.asarray(data["P"], dtype=float)
+    W = np.asarray(data["W"], dtype=float)
+    radius = float(cfg["radius"])
+
+    key = digest(
+        P, W, centers, data["topology"],
+        radius, bool(geodesic),
+    )
+
+    if key in _V3MAX_pool_cache:
+        log("CANDIDATE SUPPORT CACHE HIT")
+        return _V3MAX_pool_cache[key]
+
+    log("CANDIDATE SUPPORT START | %d candidates" % len(centers))
+
+    _, anchors = cKDTree(P).query(centers)
+    anchors = np.asarray(anchors, dtype=np.int32)
+    donors = np.argmax(W[anchors], axis=1).astype(np.int32)
+
+    graph = _v3_mesh_graph(data) if geodesic else None
+    kernels = np.zeros((len(P), len(centers)), dtype=float)
+
+    for h, anchor in enumerate(anchors):
+        progress.pulse()
+
+        if graph is not None:
+            distances = dijkstra(
+                graph,
+                directed=False,
+                indices=int(anchor),
+                limit=radius,
+            )
+        else:
+            distances = np.linalg.norm(P - P[int(anchor)], axis=1)
+
+        t = np.clip(distances / radius, 0.0, 1.0)
+        kernels[:, h] = (1.0 - t * t) ** 2
+
+    result = (anchors, donors, kernels)
+    _V3MAX_pool_cache.clear()
+    _V3MAX_pool_cache[key] = result
+
+    log("CANDIDATE SUPPORT DONE")
+    return result
+
+
+def _v3max_helper_weights(W, kernels, donors, selected, share):
+    # Matches V3's simultaneous donor-weight allocation.
+    selected = np.asarray(selected, dtype=np.int32)
+    if not len(selected):
+        return np.empty((len(W), 0), dtype=float)
+
+    chosen_donors = donors[selected]
+    chosen_kernels = kernels[:, selected]
+    result = np.zeros_like(chosen_kernels)
+
+    for donor in np.unique(chosen_donors):
+        columns = np.flatnonzero(chosen_donors == donor)
+        K = chosen_kernels[:, columns]
+
+        result[:, columns] = (
+            W[:, int(donor), None]
+            * float(share)
+            * K
+            / np.maximum(K.sum(axis=1), 1.0)[:, None]
+        )
+
+    return result
+
+
+def _v3_extend_state(
+    data, baseline, centers, kinds, cfg, geodesic, progress
+):
+    budget = int(cfg["v3maxextra"])
+    minimum_gain = float(cfg["v3gainpercent"]) / 100.0
+    rank_count = int(cfg["v3rankpoints"])
+
+    centers = np.asarray(centers, dtype=float)
+    kinds = np.asarray(kinds, dtype=np.int32)
+
+    # Drawn and externally supplied guides are mandatory.
+    mandatory = np.flatnonzero(kinds != 1).tolist()
+    automatic = np.flatnonzero(kinds == 1).tolist()
+
+    if len(mandatory) > budget:
+        raise ValueError(
+            "Maximum Extra Bones is %d, but there are %d drawn/supplied "
+            "bones. Increase the limit or remove manual bones."
+            % (budget, len(mandatory))
+        )
+
+    if budget < 0:
+        raise ValueError("Maximum Extra Bones cannot be negative.")
+
+    log(
+        "BONE BUDGET | maximum %d | mandatory %d | "
+        "automatic slots %d | automatic candidates %d"
+        % (
+            budget, len(mandatory),
+            budget - len(mandatory), len(automatic),
+        )
+    )
+
+    if budget == 0 or len(centers) == 0:
+        return _V3MAX_previous_extend(
+            data, baseline,
+            centers[:0], kinds[:0],
+            cfg, geodesic, progress,
+        )
+
+    if not bool(cfg["helpertranslation"]):
+        raise ValueError(
+            "This candidate-ranking pass requires "
+            "'Solve Helper Local Translation' to be enabled."
+        )
+
+    anchors, donors, kernels = _v3max_pool(
+        data, centers, cfg, geodesic, progress
+    )
+
+    # Evaluate the original rig's actual sampled reconstruction.
+    model = FastModel(
+        data["P"], data["W"], data["B"], data["parents"]
+    )
+
+    residuals = []
+    original_transforms = []
+
+    for frame_index, q in enumerate(baseline["q"]):
+        progress.pulse()
+        G, predicted = model.evaluate(q)
+        original_transforms.append(np.asarray(G).copy())
+        residuals.append(data["targets"][frame_index] - predicted)
+
+    residuals = np.asarray(residuals)
+    original_transforms = np.asarray(original_transforms)
+
+    # Cover the mesh and ensure each candidate's anchor is represented.
+    ids = np.unique(np.concatenate((
+        np.asarray(
+            fit_ids(data["W"], max(32, rank_count)),
+            dtype=np.int32,
+        ),
+        anchors,
+    )))
+
+    W_sample = np.asarray(data["W"])[ids]
+    K_sample = kernels[ids]
+
+    # Matrix rows = vertices; columns = frame/component pairs.
+    R = residuals[:, ids, :].transpose(1, 0, 2).reshape(len(ids), -1)
+    residual_energy = float(np.sum(R * R))
+
+    def evaluate_selection(selected):
+        X = _v3max_helper_weights(
+            W_sample, K_sample, donors, selected, cfg["share"]
+        )
+
+        if not len(selected):
+            return residual_energy, np.empty((0, R.shape[1]))
+
+        gram = X.T @ X
+        rhs = X.T @ R
+
+        # Small regularization stabilizes overlapping candidate supports.
+        ridge = max(float(np.trace(gram)) * 1e-10 / len(selected), 1e-12)
+        translations = np.linalg.lstsq(
+            gram + ridge * np.eye(len(selected)),
+            rhs,
+            rcond=None,
+        )[0]
+
+        energy = (
+            residual_energy
+            - 2.0 * float(np.sum(translations * rhs))
+            + float(np.sum(translations * (gram @ translations)))
+        )
+        return max(energy, 0.0), translations
+
+    selected = list(mandatory)
+    current_energy, translations = evaluate_selection(selected)
+    remaining = list(automatic)
+
+    numerical_floor = max(residual_energy * 1e-12, 1e-24)
+
+    log(
+        "BEST-FIT SELECTION START | %d ranking vertices | %d frames"
+        % (len(ids), len(data["sample_frames"]))
+    )
+
+    while len(selected) < budget and remaining:
+        if current_energy <= numerical_floor:
+            log("SELECTION STOP | sampled residual is already negligible")
+            break
+
+        best_candidate = None
+        best_energy = current_energy
+        best_translations = None
+
+        for trial_index, candidate in enumerate(remaining):
+            if trial_index % 8 == 0:
+                progress.pulse()
+
+            energy, trial_translations = evaluate_selection(
+                selected + [candidate]
+            )
+
+            if energy < best_energy:
+                best_candidate = candidate
+                best_energy = energy
+                best_translations = trial_translations
+
+        if best_candidate is None:
+            log("SELECTION STOP | no candidate reduces sampled error")
+            break
+
+        reduction = current_energy - best_energy
+        relative_gain = reduction / max(current_energy, numerical_floor)
+
+        if reduction <= numerical_floor or relative_gain < minimum_gain:
+            log(
+                "SELECTION STOP | best remaining reduction %.4f%% "
+                "is below the %.4f%% threshold"
+                % (relative_gain * 100.0, minimum_gain * 100.0)
+            )
+            break
+
+        selected.append(best_candidate)
+        remaining.remove(best_candidate)
+        current_energy = best_energy
+        translations = best_translations
+
+        log(
+            "SELECTED EXTRA %d/%d | candidate %d | "
+            "sampled squared-error reduction %.4f%%"
+            % (
+                len(selected), budget,
+                best_candidate, relative_gain * 100.0,
+            )
+        )
+
+    selected = np.asarray(selected, dtype=np.int32)
+
+    # Construct the actual capture weights only for selected helpers.
+    result = _V3MAX_previous_extend(
+        data, baseline,
+        centers[selected], kinds[selected],
+        cfg, geodesic, progress,
+    )
+
+    # Warm-start the solver with the fitted helper translations.
+    # They are converted from world-space deltas into parent space.
+    if len(selected):
+        _, translations = evaluate_selection(selected)
+        frame_count = len(data["sample_frames"])
+        translations = translations.reshape(
+            len(selected), frame_count, 3
+        )
+        original_count = int(data["original"])
+
+        for helper, candidate in enumerate(selected):
+            parent = int(donors[candidate])
+            for frame_index in range(frame_count):
+                parent_rotation = original_transforms[
+                    frame_index, parent, :3, :3
+                ]
+                result["q"][
+                    frame_index, original_count + helper, 3:6
+                ] = (
+                    parent_rotation.T
+                    @ translations[helper, frame_index]
+                )
+
+    log(
+        "BEST-FIT SELECTION DONE | %d original + %d extra "
+        "= %d total | extra limit %d"
+        % (
+            int(data["original"]), len(selected),
+            int(data["original"]) + len(selected), budget,
+        )
+    )
+    return result
+
+
+def placement_cache(node, data, cfg, progress, upper):
+    local_cfg = dict(cfg)
+    local_cfg["v3maxextra"] = int(node.evalParm("v3maxextra"))
+    local_cfg["v3gainpercent"] = float(node.evalParm("v3gainpercent"))
+    local_cfg["v3rankpoints"] = int(node.evalParm("v3rankpoints"))
+
+    # V3's placement key already includes datarevision.
+    # Extend that key without changing the user's revision parameter.
+    local_cfg["datarevision"] = digest(
+        cfg.get("datarevision", 0),
+        "hard-budget-error-ranking-v1",
+        local_cfg["v3maxextra"],
+        local_cfg["v3gainpercent"],
+        local_cfg["v3rankpoints"],
+    )
+
+    state, directory = _V3MAX_previous_placement_cache(
+        node, data, local_cfg, progress, upper
+    )
+
+    original_count = int(data["original"])
+    extra_count = len(state["B"]) - original_count
+    budget = local_cfg["v3maxextra"]
+
+    if extra_count > budget:
+        raise ValueError(
+            "Internal budget check failed: %d helpers exceeds limit %d."
+            % (extra_count, budget)
+        )
+
+    # Store the selected layout, including on a placement-cache hit.
+    selected_positions = (
+        np.asarray(state["B"])[original_count:, :3, 3]
+        * float(data["scale"])
+    )
+
+    selected_kinds = np.asarray(
+        state.get("kinds", np.ones(extra_count)),
+        dtype=np.int32,
+    )
+
+    node.setUserData("v3_selected_layout", json.dumps({
+        "signature": signature(node),
+        "positions": selected_positions.tolist(),
+        "kinds": selected_kinds.tolist(),
+    }))
+
+    if node.parm("v3budgetreport") is not None:
+        node.parm("v3budgetreport").set(
+            "%d original + %d extra = %d total; extra limit %d"
+            % (
+                original_count, extra_count,
+                original_count + extra_count, budget,
+            )
+        )
+
+    refresh = node.parm("v3layoutrefresh")
+    if refresh is not None:
+        refresh.set(refresh.evalAsInt() + 1)
+
+    return state, directory
+
+
+def v3_guide_cook(sop):
+    # Show selected helpers, not the complete Labs candidate pool.
+    node = sop.parent()
+    node.evalParm("v3layoutrefresh")
+
+    raw = node.userData("v3_selected_layout")
+    if not raw:
+        raise hou.NodeError(
+            "Press Update Best Placement / Preview Solve first."
+        )
+
+    record = json.loads(raw)
+    if record["signature"] != signature(node):
+        raise hou.NodeError(
+            "Placement settings changed. "
+            "Press Update Best Placement / Preview Solve."
+        )
+
+    geo = sop.geometry()
+    P = positions(geo)
+    scale = float(np.linalg.norm(np.ptp(P, axis=0)))
+    size = max(scale * float(node.evalParm("v3_markersize")), 1e-8)
+
+    cd = geo.findPointAttrib("Cd")
+    if cd is None:
+        cd = geo.addAttrib(
+            hou.attribType.Point, "Cd", (0.25, 0.25, 0.25)
+        )
+
+    geo.setPointFloatAttribValues(
+        "Cd", (0.25, 0.25, 0.25) * len(geo.points())
+    )
+
+    palette = {
+        0: (0.15, 0.45, 1.00),
+        1: (1.00, 0.35, 0.03),
+        2: (0.15, 1.00, 0.30),
+        3: (0.75, 0.25, 1.00),
+    }
+
+    def cross(center, color):
+        for axis in range(3):
+            a, b = list(center), list(center)
+            a[axis] -= size
+            b[axis] += size
+
+            pa, pb = geo.createPoint(), geo.createPoint()
+            pa.setPosition(a)
+            pb.setPosition(b)
+            pa.setAttribValue(cd, color)
+            pb.setAttribValue(cd, color)
+
+            line = geo.createPolygon()
+            line.setIsClosed(False)
+            line.addVertex(pa)
+            line.addVertex(pb)
+
+    original = sop.inputs()[2].geometry()
+    for point in original.points():
+        cross(point.position(), palette[0])
+
+    for position, kind in zip(record["positions"], record["kinds"]):
+        cross(position, palette[int(kind)])
+
+
+def v3max_update(node):
+    # Existing button handles cancellation and logs solve failures.
+    button(node, False)
+
+    raw = node.userData("v3_selected_layout")
+    if raw:
+        record = json.loads(raw)
+        if record["signature"] == signature(node):
+            v3_show_placement(node)
+
+
+=== OUTER INTERFACE ===
+
+hou_parm_template_group = hou.ParmTemplateGroup()
+# Code for parameter template
+hou_parm_template = hou.FolderParmTemplate("standardfolder", "Standard", folder_type=hou.folderType.Tabs, default_value=0, ends_tab_group=False)
+# Code for parameter template
+hou_parm_template2 = hou.StringParmTemplate("label1", "Input #1 Label", 1, default_value=(["Sub-Network Input #1"]), naming_scheme=hou.parmNamingScheme.Base1, string_type=hou.stringParmType.Regular, menu_items=([]), menu_labels=([]), icon_names=([]), item_generator_script="", item_generator_script_language=hou.scriptLanguage.Python, menu_type=hou.menuType.Normal)
+hou_parm_template.addParmTemplate(hou_parm_template2)
+# Code for parameter template
+hou_parm_template2 = hou.StringParmTemplate("label2", "Input #2 Label", 1, default_value=(["Sub-Network Input #2"]), naming_scheme=hou.parmNamingScheme.Base1, string_type=hou.stringParmType.Regular, menu_items=([]), menu_labels=([]), icon_names=([]), item_generator_script="", item_generator_script_language=hou.scriptLanguage.Python, menu_type=hou.menuType.Normal)
+hou_parm_template.addParmTemplate(hou_parm_template2)
+# Code for parameter template
+hou_parm_template2 = hou.StringParmTemplate("label3", "Input #3 Label", 1, default_value=(["Sub-Network Input #3"]), naming_scheme=hou.parmNamingScheme.Base1, string_type=hou.stringParmType.Regular, menu_items=([]), menu_labels=([]), icon_names=([]), item_generator_script="", item_generator_script_language=hou.scriptLanguage.Python, menu_type=hou.menuType.Normal)
+hou_parm_template.addParmTemplate(hou_parm_template2)
+# Code for parameter template
+hou_parm_template2 = hou.StringParmTemplate("label4", "Input #4 Label", 1, default_value=(["Sub-Network Input #4"]), naming_scheme=hou.parmNamingScheme.Base1, string_type=hou.stringParmType.Regular, menu_items=([]), menu_labels=([]), icon_names=([]), item_generator_script="", item_generator_script_language=hou.scriptLanguage.Python, menu_type=hou.menuType.Normal)
+hou_parm_template.addParmTemplate(hou_parm_template2)
+hou_parm_template_group.append(hou_parm_template)
+# Code for parameter template
+hou_parm_template = hou.FolderParmTemplate("standardfolder_1", "Spare", folder_type=hou.folderType.Tabs, default_value=0, ends_tab_group=False)
+# Code for parameter template
+hou_parm_template2 = hou.LabelParmTemplate("help", "Three inputs: Rest captured mesh | Original rest skeleton | Vertex animation", column_labels=([""]))
+hou_parm_template.addParmTemplate(hou_parm_template2)
+# Code for parameter template
+hou_parm_template2 = hou.IntParmTemplate("start", "Start Frame", 1, default_value=([1]), min=0, max=10, min_is_strict=False, max_is_strict=False, look=hou.parmLook.Regular, naming_scheme=hou.parmNamingScheme.Base1, menu_items=([]), menu_labels=([]), icon_names=([]), item_generator_script="", item_generator_script_language=hou.scriptLanguage.Python, menu_type=hou.menuType.Normal, menu_use_token=False)
+hou_parm_template.addParmTemplate(hou_parm_template2)
+# Code for parameter template
+hou_parm_template2 = hou.IntParmTemplate("end", "End Frame", 1, default_value=([420]), min=0, max=10, min_is_strict=False, max_is_strict=False, look=hou.parmLook.Regular, naming_scheme=hou.parmNamingScheme.Base1, menu_items=([]), menu_labels=([]), icon_names=([]), item_generator_script="", item_generator_script_language=hou.scriptLanguage.Python, menu_type=hou.menuType.Normal, menu_use_token=False)
+hou_parm_template.addParmTemplate(hou_parm_template2)
+# Code for parameter template
+hou_parm_template2 = hou.IntParmTemplate("restframe", "Rest Input Frame", 1, default_value=([1]), min=0, max=10, min_is_strict=False, max_is_strict=False, look=hou.parmLook.Regular, naming_scheme=hou.parmNamingScheme.Base1, menu_items=([]), menu_labels=([]), icon_names=([]), item_generator_script="", item_generator_script_language=hou.scriptLanguage.Python, menu_type=hou.menuType.Normal, menu_use_token=False)
+hou_parm_template.addParmTemplate(hou_parm_template2)
+# Code for parameter template
+hou_parm_template2 = hou.MenuParmTemplate("placement", "Placement Mode", menu_items=(["adaptive","uniform"]), menu_labels=(["Adaptive Placement","Uniform Placement"]), default_value=0, icon_names=([]), item_generator_script="", item_generator_script_language=hou.scriptLanguage.Python, menu_type=hou.menuType.Normal, menu_use_token=False, is_button_strip=False, strip_uses_icons=False)
+hou_parm_template2.hide(True)
+hou_parm_template.addParmTemplate(hou_parm_template2)
+# Code for parameter template
+hou_parm_template2 = hou.IntParmTemplate("addbones", "Number of Bones to Add", 1, default_value=([5]), min=0, max=100, min_is_strict=False, max_is_strict=False, look=hou.parmLook.Regular, naming_scheme=hou.parmNamingScheme.Base1, menu_items=([]), menu_labels=([]), icon_names=([]), item_generator_script="", item_generator_script_language=hou.scriptLanguage.Python, menu_type=hou.menuType.Normal, menu_use_token=False)
+hou_parm_template2.hide(True)
+hou_parm_template.addParmTemplate(hou_parm_template2)
+# Code for parameter template
+hou_parm_template2 = hou.FloatParmTemplate("radius", "Helper Radius / Mesh Diagonal", 1, default_value=([0.12]), min=0.001, max=1, min_is_strict=False, max_is_strict=False, look=hou.parmLook.Regular, naming_scheme=hou.parmNamingScheme.Base1)
+hou_parm_template.addParmTemplate(hou_parm_template2)
+# Code for parameter template
+hou_parm_template2 = hou.FloatParmTemplate("share", "Donor Weight Share", 1, default_value=([0.8]), min=0.01, max=0.99, min_is_strict=False, max_is_strict=False, look=hou.parmLook.Regular, naming_scheme=hou.parmNamingScheme.Base1)
+hou_parm_template.addParmTemplate(hou_parm_template2)
+# Code for parameter template
+hou_parm_template2 = hou.IntParmTemplate("placementframes", "Placement Sample Frames", 1, default_value=([8]), min=1, max=50, min_is_strict=False, max_is_strict=False, look=hou.parmLook.Regular, naming_scheme=hou.parmNamingScheme.Base1, menu_items=([]), menu_labels=([]), icon_names=([]), item_generator_script="", item_generator_script_language=hou.scriptLanguage.Python, menu_type=hou.menuType.Normal, menu_use_token=False)
+hou_parm_template.addParmTemplate(hou_parm_template2)
+# Code for parameter template
+hou_parm_template2 = hou.IntParmTemplate("fitpoints", "Fit Vertices (0 = All)", 1, default_value=([2000]), min=0, max=20000, min_is_strict=False, max_is_strict=False, look=hou.parmLook.Regular, naming_scheme=hou.parmNamingScheme.Base1, menu_items=([]), menu_labels=([]), icon_names=([]), item_generator_script="", item_generator_script_language=hou.scriptLanguage.Python, menu_type=hou.menuType.Normal, menu_use_token=False)
+hou_parm_template.addParmTemplate(hou_parm_template2)
+# Code for parameter template
+hou_parm_template2 = hou.IntParmTemplate("iterations", "Max Solver Evaluations", 1, default_value=([80]), min=1, max=500, min_is_strict=False, max_is_strict=False, look=hou.parmLook.Regular, naming_scheme=hou.parmNamingScheme.Base1, menu_items=([]), menu_labels=([]), icon_names=([]), item_generator_script="", item_generator_script_language=hou.scriptLanguage.Python, menu_type=hou.menuType.Normal, menu_use_token=False)
+hou_parm_template.addParmTemplate(hou_parm_template2)
+# Code for parameter template
+hou_parm_template2 = hou.FloatParmTemplate("tolerance", "Solver Tolerance", 1, default_value=([1e-07]), min=0, max=10, min_is_strict=False, max_is_strict=False, look=hou.parmLook.Regular, naming_scheme=hou.parmNamingScheme.Base1)
+hou_parm_template.addParmTemplate(hou_parm_template2)
+# Code for parameter template
+hou_parm_template2 = hou.FloatParmTemplate("restreg", "Rest Regularization", 1, default_value=([1e-07]), min=0, max=0.01, min_is_strict=False, max_is_strict=False, look=hou.parmLook.Regular, naming_scheme=hou.parmNamingScheme.Base1)
+hou_parm_template.addParmTemplate(hou_parm_template2)
+# Code for parameter template
+hou_parm_template2 = hou.FloatParmTemplate("temporal", "Temporal Regularization", 1, default_value=([1e-06]), min=0, max=0.01, min_is_strict=False, max_is_strict=False, look=hou.parmLook.Regular, naming_scheme=hou.parmNamingScheme.Base1)
+hou_parm_template.addParmTemplate(hou_parm_template2)
+# Code for parameter template
+hou_parm_template2 = hou.ToggleParmTemplate("roottranslation", "Solve Root Translation", default_value=True)
+hou_parm_template.addParmTemplate(hou_parm_template2)
+# Code for parameter template
+hou_parm_template2 = hou.ToggleParmTemplate("helpertranslation", "Solve Helper Local Translation", default_value=True)
+hou_parm_template.addParmTemplate(hou_parm_template2)
+# Code for parameter template
+hou_parm_template2 = hou.StringParmTemplate("cachedir", "Bake Directory", 1, default_value=(["$HIP/v2b_cache"]), naming_scheme=hou.parmNamingScheme.Base1, string_type=hou.stringParmType.FileReference, file_type=hou.fileType.Any, menu_items=([]), menu_labels=([]), icon_names=([]), item_generator_script="", item_generator_script_language=hou.scriptLanguage.Python, menu_type=hou.menuType.StringReplace)
+hou_parm_template.addParmTemplate(hou_parm_template2)
+# Code for parameter template
+hou_parm_template2 = hou.FloatParmTemplate("errorlimit", "Error Color Red At (Scene Units)", 1, default_value=([0.01]), min=1e-05, max=1, min_is_strict=False, max_is_strict=False, look=hou.parmLook.Regular, naming_scheme=hou.parmNamingScheme.Base1)
+hou_parm_template.addParmTemplate(hou_parm_template2)
+# Code for parameter template
+hou_parm_template2 = hou.ButtonParmTemplate("bake", "Final Bake / Resume")
+hou_parm_template2.setScriptCallback("import hou, types, hashlib\nowner = kwargs['node']\nsource = owner.userData('v2b_core')\nkey = '_v2b_' + hashlib.sha256(source.encode()).hexdigest()[:16]\nmodule = getattr(hou.session, key, None)\nif module is None:\n    module = types.ModuleType(key)\n    exec(compile(source, '<v2b embedded solver>', 'exec'), module.__dict__)\n    setattr(hou.session, key, module)\nmodule.button(owner, True)")
+hou_parm_template2.setScriptCallbackLanguage(hou.scriptLanguage.Python)
+hou_parm_template2.setTags({"script_callback": "import hou, types, hashlib\nowner = kwargs['node']\nsource = owner.userData('v2b_core')\nkey = '_v2b_' + hashlib.sha256(source.encode()).hexdigest()[:16]\nmodule = getattr(hou.session, key, None)\nif module is None:\n    module = types.ModuleType(key)\n    exec(compile(source, '<v2b embedded solver>', 'exec'), module.__dict__)\n    setattr(hou.session, key, module)\nmodule.button(owner, True)", "script_callback_language": "python"})
+hou_parm_template.addParmTemplate(hou_parm_template2)
+# Code for parameter template
+hou_parm_template2 = hou.ButtonParmTemplate("verify", "Verify Native Bone Deform")
+hou_parm_template2.setScriptCallback("import hou, types, hashlib\nowner = kwargs['node']\nsource = owner.userData('v2b_core')\nkey = '_v2b_' + hashlib.sha256(source.encode()).hexdigest()[:16]\nmodule = getattr(hou.session, key, None)\nif module is None:\n    module = types.ModuleType(key)\n    exec(compile(source, '<v2b embedded solver>', 'exec'), module.__dict__)\n    setattr(hou.session, key, module)\nmodule.verify(owner)")
+hou_parm_template2.setScriptCallbackLanguage(hou.scriptLanguage.Python)
+hou_parm_template2.setTags({"script_callback": "import hou, types, hashlib\nowner = kwargs['node']\nsource = owner.userData('v2b_core')\nkey = '_v2b_' + hashlib.sha256(source.encode()).hexdigest()[:16]\nmodule = getattr(hou.session, key, None)\nif module is None:\n    module = types.ModuleType(key)\n    exec(compile(source, '<v2b embedded solver>', 'exec'), module.__dict__)\n    setattr(hou.session, key, module)\nmodule.verify(owner)", "script_callback_language": "python"})
+hou_parm_template.addParmTemplate(hou_parm_template2)
+# Code for parameter template
+hou_parm_template2 = hou.ButtonParmTemplate("preview", "View Error Preview")
+hou_parm_template2.setScriptCallback("n=kwargs['node'].node('ERROR_PREVIEW'); n.setDisplayFlag(True); n.setRenderFlag(True); n.setCurrent(True, clear_all_selected=True)")
+hou_parm_template2.setScriptCallbackLanguage(hou.scriptLanguage.Python)
+hou_parm_template2.setTags({"script_callback": "n=kwargs['node'].node('ERROR_PREVIEW'); n.setDisplayFlag(True); n.setRenderFlag(True); n.setCurrent(True, clear_all_selected=True)", "script_callback_language": "python"})
+hou_parm_template.addParmTemplate(hou_parm_template2)
+# Code for parameter template
+hou_parm_template2 = hou.StringParmTemplate("report", "Last Bake Report", 1, default_value=(["Not baked."]), naming_scheme=hou.parmNamingScheme.Base1, string_type=hou.stringParmType.Regular, menu_items=([]), menu_labels=([]), icon_names=([]), item_generator_script="", item_generator_script_language=hou.scriptLanguage.Python, menu_type=hou.menuType.Normal)
+hou_parm_template.addParmTemplate(hou_parm_template2)
+# Code for parameter template
+hou_parm_template2 = hou.IntParmTemplate("revision", "Bake Revision", 1, default_value=([0]), min=0, max=10, min_is_strict=False, max_is_strict=False, look=hou.parmLook.Regular, naming_scheme=hou.parmNamingScheme.Base1, menu_items=([]), menu_labels=([]), icon_names=([]), item_generator_script="", item_generator_script_language=hou.scriptLanguage.Python, menu_type=hou.menuType.Normal, menu_use_token=False)
+hou_parm_template2.hide(True)
+hou_parm_template.addParmTemplate(hou_parm_template2)
+hou_parm_template_group.append(hou_parm_template)
+# Code for parameter template
+hou_parm_template = hou.ToggleParmTemplate("repairunweighted", "Repair Unweighted Vertices", default_value=False)
+hou_parm_template_group.append(hou_parm_template)
+# Code for parameter template
+hou_parm_template = hou.IntParmTemplate("previewpoints", "Preview Fit Vertices (0 = All)", 1, default_value=([1000]), min=0, max=10000, min_is_strict=False, max_is_strict=False, look=hou.parmLook.Regular, naming_scheme=hou.parmNamingScheme.Base1, menu_items=([]), menu_labels=([]), icon_names=([]), item_generator_script="", item_generator_script_language=hou.scriptLanguage.Python, menu_type=hou.menuType.Normal, menu_use_token=False)
+hou_parm_template_group.append(hou_parm_template)
+# Code for parameter template
+hou_parm_template = hou.IntParmTemplate("previewiterations", "Preview Initial Evaluations", 1, default_value=([15]), min=1, max=100, min_is_strict=False, max_is_strict=False, look=hou.parmLook.Regular, naming_scheme=hou.parmNamingScheme.Base1, menu_items=([]), menu_labels=([]), icon_names=([]), item_generator_script="", item_generator_script_language=hou.scriptLanguage.Python, menu_type=hou.menuType.Normal, menu_use_token=False)
+hou_parm_template_group.append(hou_parm_template)
+# Code for parameter template
+hou_parm_template = hou.IntParmTemplate("helperiterations", "Local Helper Evaluations", 1, default_value=([10]), min=1, max=100, min_is_strict=False, max_is_strict=False, look=hou.parmLook.Regular, naming_scheme=hou.parmNamingScheme.Base1, menu_items=([]), menu_labels=([]), icon_names=([]), item_generator_script="", item_generator_script_language=hou.scriptLanguage.Python, menu_type=hou.menuType.Normal, menu_use_token=False)
+hou_parm_template.hide(True)
+hou_parm_template_group.append(hou_parm_template)
+# Code for parameter template
+hou_parm_template = hou.IntParmTemplate("refineevery", "Global Refinement Every N Helpers", 1, default_value=([5]), min=1, max=50, min_is_strict=False, max_is_strict=False, look=hou.parmLook.Regular, naming_scheme=hou.parmNamingScheme.Base1, menu_items=([]), menu_labels=([]), icon_names=([]), item_generator_script="", item_generator_script_language=hou.scriptLanguage.Python, menu_type=hou.menuType.Normal, menu_use_token=False)
+hou_parm_template.hide(True)
+hou_parm_template_group.append(hou_parm_template)
+# Code for parameter template
+hou_parm_template = hou.IntParmTemplate("previewrefine", "Preview Refinement Evaluations", 1, default_value=([10]), min=1, max=100, min_is_strict=False, max_is_strict=False, look=hou.parmLook.Regular, naming_scheme=hou.parmNamingScheme.Base1, menu_items=([]), menu_labels=([]), icon_names=([]), item_generator_script="", item_generator_script_language=hou.scriptLanguage.Python, menu_type=hou.menuType.Normal, menu_use_token=False)
+hou_parm_template_group.append(hou_parm_template)
+# Code for parameter template
+hou_parm_template = hou.ToggleParmTemplate("exclude_repaired", "Exclude Repaired Vertices From Placement Priority", default_value=True)
+hou_parm_template.hide(True)
+hou_parm_template_group.append(hou_parm_template)
+# Code for parameter template
+hou_parm_template = hou.IntParmTemplate("datarevision", "Cache Revision (Increment to Reset)", 1, default_value=([0]), min=0, max=10, min_is_strict=False, max_is_strict=False, look=hou.parmLook.Regular, naming_scheme=hou.parmNamingScheme.Base1, menu_items=([]), menu_labels=([]), icon_names=([]), item_generator_script="", item_generator_script_language=hou.scriptLanguage.Python, menu_type=hou.menuType.Normal, menu_use_token=False)
+hou_parm_template_group.append(hou_parm_template)
+# Code for parameter template
+hou_parm_template = hou.ButtonParmTemplate("previewsolve", "Preview Solve / Resume")
+hou_parm_template.setScriptCallback("import hou, types, hashlib\nowner = kwargs['node']\nsource = owner.userData('v2b_core')\nkey = '_v2b_' + hashlib.sha256(source.encode()).hexdigest()[:16]\nmodule = getattr(hou.session, key, None)\nif module is None:\n    module = types.ModuleType(key)\n    exec(compile(source, '<v2b embedded solver>', 'exec'), module.__dict__)\n    setattr(hou.session, key, module)\nmodule.button(owner, False)")
+hou_parm_template.setScriptCallbackLanguage(hou.scriptLanguage.Python)
+hou_parm_template.setTags({"script_callback": "import hou, types, hashlib\nowner = kwargs['node']\nsource = owner.userData('v2b_core')\nkey = '_v2b_' + hashlib.sha256(source.encode()).hexdigest()[:16]\nmodule = getattr(hou.session, key, None)\nif module is None:\n    module = types.ModuleType(key)\n    exec(compile(source, '<v2b embedded solver>', 'exec'), module.__dict__)\n    setattr(hou.session, key, module)\nmodule.button(owner, False)", "script_callback_language": "python"})
+hou_parm_template_group.append(hou_parm_template)
+# Code for parameter template
+hou_parm_template = hou.FolderParmTemplate("v3_placement_controls", "Labs Bone Placement", folder_type=hou.folderType.Simple, default_value=0, ends_tab_group=False)
+hou_parm_template.setTags({"group_type": "simple"})
+# Code for parameter template
+hou_parm_template2 = hou.LabelParmTemplate("v3_placement_help", "Use Open Labs Placement for automatic count, mode and drawn bones.", column_labels=([""]))
+hou_parm_template.addParmTemplate(hou_parm_template2)
+# Code for parameter template
+hou_parm_template2 = hou.ButtonParmTemplate("v3_open", "Open Labs Placement")
+hou_parm_template2.setScriptCallback("\nimport hou, types, hashlib\nowner = kwargs['node']\nsource = owner.userData(\"v2b_core\")\nkey = \"_v2b_\" + hashlib.sha256(source.encode()).hexdigest()[:16]\nmodule = getattr(hou.session, key, None)\nif module is None:\n    module = types.ModuleType(key)\n    exec(compile(source, \"<v2b embedded solver>\", \"exec\"), module.__dict__)\n    setattr(hou.session, key, module)\n\nmodule.v3_open(owner, False)")
+hou_parm_template2.setScriptCallbackLanguage(hou.scriptLanguage.Python)
+hou_parm_template2.setTags({"script_callback": "\nimport hou, types, hashlib\nowner = kwargs['node']\nsource = owner.userData(\"v2b_core\")\nkey = \"_v2b_\" + hashlib.sha256(source.encode()).hexdigest()[:16]\nmodule = getattr(hou.session, key, None)\nif module is None:\n    module = types.ModuleType(key)\n    exec(compile(source, \"<v2b embedded solver>\", \"exec\"), module.__dict__)\n    setattr(hou.session, key, module)\n\nmodule.v3_open(owner, False)", "script_callback_language": "python"})
+hou_parm_template.addParmTemplate(hou_parm_template2)
+# Code for parameter template
+hou_parm_template2 = hou.ButtonParmTemplate("v3_draw", "Draw Manual Bones")
+hou_parm_template2.setScriptCallback("\nimport hou, types, hashlib\nowner = kwargs['node']\nsource = owner.userData(\"v2b_core\")\nkey = \"_v2b_\" + hashlib.sha256(source.encode()).hexdigest()[:16]\nmodule = getattr(hou.session, key, None)\nif module is None:\n    module = types.ModuleType(key)\n    exec(compile(source, \"<v2b embedded solver>\", \"exec\"), module.__dict__)\n    setattr(hou.session, key, module)\n\nmodule.v3_open(owner, True)")
+hou_parm_template2.setScriptCallbackLanguage(hou.scriptLanguage.Python)
+hou_parm_template2.setTags({"script_callback": "\nimport hou, types, hashlib\nowner = kwargs['node']\nsource = owner.userData(\"v2b_core\")\nkey = \"_v2b_\" + hashlib.sha256(source.encode()).hexdigest()[:16]\nmodule = getattr(hou.session, key, None)\nif module is None:\n    module = types.ModuleType(key)\n    exec(compile(source, \"<v2b embedded solver>\", \"exec\"), module.__dict__)\n    setattr(hou.session, key, module)\n\nmodule.v3_open(owner, True)", "script_callback_language": "python"})
+hou_parm_template.addParmTemplate(hou_parm_template2)
+# Code for parameter template
+hou_parm_template2 = hou.ButtonParmTemplate("v3_show", "Show Rest Placement")
+hou_parm_template2.setScriptCallback("\nimport hou, types, hashlib\nowner = kwargs['node']\nsource = owner.userData(\"v2b_core\")\nkey = \"_v2b_\" + hashlib.sha256(source.encode()).hexdigest()[:16]\nmodule = getattr(hou.session, key, None)\nif module is None:\n    module = types.ModuleType(key)\n    exec(compile(source, \"<v2b embedded solver>\", \"exec\"), module.__dict__)\n    setattr(hou.session, key, module)\n\nmodule.v3_show_placement(owner)")
+hou_parm_template2.setScriptCallbackLanguage(hou.scriptLanguage.Python)
+hou_parm_template2.setTags({"script_callback": "\nimport hou, types, hashlib\nowner = kwargs['node']\nsource = owner.userData(\"v2b_core\")\nkey = \"_v2b_\" + hashlib.sha256(source.encode()).hexdigest()[:16]\nmodule = getattr(hou.session, key, None)\nif module is None:\n    module = types.ModuleType(key)\n    exec(compile(source, \"<v2b embedded solver>\", \"exec\"), module.__dict__)\n    setattr(hou.session, key, module)\n\nmodule.v3_show_placement(owner)", "script_callback_language": "python"})
+hou_parm_template.addParmTemplate(hou_parm_template2)
+# Code for parameter template
+hou_parm_template2 = hou.ToggleParmTemplate("v3_geodesic", "Use Mesh Distance for Helper Weights", default_value=True)
+hou_parm_template.addParmTemplate(hou_parm_template2)
+# Code for parameter template
+hou_parm_template2 = hou.FloatParmTemplate("v3_markersize", "Marker Size / Mesh Diagonal", 1, default_value=([0.006]), min=0.0001, max=0.05, min_is_strict=True, max_is_strict=False, look=hou.parmLook.Regular, naming_scheme=hou.parmNamingScheme.Base1)
+hou_parm_template.addParmTemplate(hou_parm_template2)
+hou_parm_template_group.append(hou_parm_template)
+# Code for parameter template
+hou_parm_template = hou.FolderParmTemplate("v3err_controls", "Before / After Error Preview", folder_type=hou.folderType.Simple, default_value=0, ends_tab_group=False)
+hou_parm_template.setTags({"group_type": "simple"})
+# Code for parameter template
+hou_parm_template2 = hou.ButtonParmTemplate("v3err_baseline", "Build Original-Only Preview")
+hou_parm_template2.setScriptCallback("\nimport hou, types, hashlib\nowner = kwargs['node']\nsource = owner.userData(\"v2b_core\")\nkey = \"_v2b_\" + hashlib.sha256(source.encode()).hexdigest()[:16]\nmodule = getattr(hou.session, key, None)\nif module is None:\n    module = types.ModuleType(key)\n    exec(compile(source, \"<v2b embedded solver>\", \"exec\"), module.__dict__)\n    setattr(hou.session, key, module)\n\nmodule.v3ev_build_original(owner)")
+hou_parm_template2.setScriptCallbackLanguage(hou.scriptLanguage.Python)
+hou_parm_template2.setTags({"script_callback": "\nimport hou, types, hashlib\nowner = kwargs['node']\nsource = owner.userData(\"v2b_core\")\nkey = \"_v2b_\" + hashlib.sha256(source.encode()).hexdigest()[:16]\nmodule = getattr(hou.session, key, None)\nif module is None:\n    module = types.ModuleType(key)\n    exec(compile(source, \"<v2b embedded solver>\", \"exec\"), module.__dict__)\n    setattr(hou.session, key, module)\n\nmodule.v3ev_build_original(owner)", "script_callback_language": "python"})
+hou_parm_template.addParmTemplate(hou_parm_template2)
+# Code for parameter template
+hou_parm_template2 = hou.MenuParmTemplate("v3err_mode", "Error View", menu_items=(["off","before","after","improvement"]), menu_labels=(["Off","Before — Original Bones Only","After — Original + Helpers","Improvement — Green Better / Red Worse"]), default_value=0, icon_names=([]), item_generator_script="", item_generator_script_language=hou.scriptLanguage.Python, menu_type=hou.menuType.Normal, menu_use_token=False, is_button_strip=False, strip_uses_icons=False)
+hou_parm_template2.setScriptCallback("\nimport hou, types, hashlib\nowner = kwargs['node']\nsource = owner.userData(\"v2b_core\")\nkey = \"_v2b_\" + hashlib.sha256(source.encode()).hexdigest()[:16]\nmodule = getattr(hou.session, key, None)\nif module is None:\n    module = types.ModuleType(key)\n    exec(compile(source, \"<v2b embedded solver>\", \"exec\"), module.__dict__)\n    setattr(hou.session, key, module)\n\nmodule.v3ev_show(owner)")
+hou_parm_template2.setScriptCallbackLanguage(hou.scriptLanguage.Python)
+hou_parm_template2.setTags({"script_callback": "\nimport hou, types, hashlib\nowner = kwargs['node']\nsource = owner.userData(\"v2b_core\")\nkey = \"_v2b_\" + hashlib.sha256(source.encode()).hexdigest()[:16]\nmodule = getattr(hou.session, key, None)\nif module is None:\n    module = types.ModuleType(key)\n    exec(compile(source, \"<v2b embedded solver>\", \"exec\"), module.__dict__)\n    setattr(hou.session, key, module)\n\nmodule.v3ev_show(owner)", "script_callback_language": "python"})
+hou_parm_template.addParmTemplate(hou_parm_template2)
+# Code for parameter template
+hou_parm_template2 = hou.MenuParmTemplate("v3err_method", "Display", menu_items=(["nearest","average","maximum"]), menu_labels=(["Nearest Solved Sample to Current Frame","Average Across Samples","Maximum Across Samples"]), default_value=1, icon_names=([]), item_generator_script="", item_generator_script_language=hou.scriptLanguage.Python, menu_type=hou.menuType.Normal, menu_use_token=False, is_button_strip=False, strip_uses_icons=False)
+hou_parm_template2.setScriptCallback("\nimport hou, types, hashlib\nowner = kwargs['node']\nsource = owner.userData(\"v2b_core\")\nkey = \"_v2b_\" + hashlib.sha256(source.encode()).hexdigest()[:16]\nmodule = getattr(hou.session, key, None)\nif module is None:\n    module = types.ModuleType(key)\n    exec(compile(source, \"<v2b embedded solver>\", \"exec\"), module.__dict__)\n    setattr(hou.session, key, module)\n\nmodule.v3ev_show(owner)")
+hou_parm_template2.setScriptCallbackLanguage(hou.scriptLanguage.Python)
+hou_parm_template2.setTags({"script_callback": "\nimport hou, types, hashlib\nowner = kwargs['node']\nsource = owner.userData(\"v2b_core\")\nkey = \"_v2b_\" + hashlib.sha256(source.encode()).hexdigest()[:16]\nmodule = getattr(hou.session, key, None)\nif module is None:\n    module = types.ModuleType(key)\n    exec(compile(source, \"<v2b embedded solver>\", \"exec\"), module.__dict__)\n    setattr(hou.session, key, module)\n\nmodule.v3ev_show(owner)", "script_callback_language": "python"})
+hou_parm_template.addParmTemplate(hou_parm_template2)
+# Code for parameter template
+hou_parm_template2 = hou.FloatParmTemplate("v3err_limit", "Error / Improvement Color Scale", 1, default_value=([0.01]), min=1e-06, max=1, min_is_strict=True, max_is_strict=False, look=hou.parmLook.Regular, naming_scheme=hou.parmNamingScheme.Base1)
+hou_parm_template2.setScriptCallback("\nimport hou, types, hashlib\nowner = kwargs['node']\nsource = owner.userData(\"v2b_core\")\nkey = \"_v2b_\" + hashlib.sha256(source.encode()).hexdigest()[:16]\nmodule = getattr(hou.session, key, None)\nif module is None:\n    module = types.ModuleType(key)\n    exec(compile(source, \"<v2b embedded solver>\", \"exec\"), module.__dict__)\n    setattr(hou.session, key, module)\n\nmodule.v3ev_show(owner)")
+hou_parm_template2.setScriptCallbackLanguage(hou.scriptLanguage.Python)
+hou_parm_template2.setTags({"script_callback": "\nimport hou, types, hashlib\nowner = kwargs['node']\nsource = owner.userData(\"v2b_core\")\nkey = \"_v2b_\" + hashlib.sha256(source.encode()).hexdigest()[:16]\nmodule = getattr(hou.session, key, None)\nif module is None:\n    module = types.ModuleType(key)\n    exec(compile(source, \"<v2b embedded solver>\", \"exec\"), module.__dict__)\n    setattr(hou.session, key, module)\n\nmodule.v3ev_show(owner)", "script_callback_language": "python"})
+hou_parm_template.addParmTemplate(hou_parm_template2)
+# Code for parameter template
+hou_parm_template2 = hou.ButtonParmTemplate("v3err_show", "Show Error on Rest Mesh")
+hou_parm_template2.setScriptCallback("\nimport hou, types, hashlib\nowner = kwargs['node']\nsource = owner.userData(\"v2b_core\")\nkey = \"_v2b_\" + hashlib.sha256(source.encode()).hexdigest()[:16]\nmodule = getattr(hou.session, key, None)\nif module is None:\n    module = types.ModuleType(key)\n    exec(compile(source, \"<v2b embedded solver>\", \"exec\"), module.__dict__)\n    setattr(hou.session, key, module)\n\nmodule.v3ev_show(owner)")
+hou_parm_template2.setScriptCallbackLanguage(hou.scriptLanguage.Python)
+hou_parm_template2.setTags({"script_callback": "\nimport hou, types, hashlib\nowner = kwargs['node']\nsource = owner.userData(\"v2b_core\")\nkey = \"_v2b_\" + hashlib.sha256(source.encode()).hexdigest()[:16]\nmodule = getattr(hou.session, key, None)\nif module is None:\n    module = types.ModuleType(key)\n    exec(compile(source, \"<v2b embedded solver>\", \"exec\"), module.__dict__)\n    setattr(hou.session, key, module)\n\nmodule.v3ev_show(owner)", "script_callback_language": "python"})
+hou_parm_template.addParmTemplate(hou_parm_template2)
+# Code for parameter template
+hou_parm_template2 = hou.LabelParmTemplate("v3err_help", "Before/After share one scale. Comparison uses the baseline sample frames.", column_labels=([""]))
+hou_parm_template.addParmTemplate(hou_parm_template2)
+# Code for parameter template
+hou_parm_template2 = hou.IntParmTemplate("v3err_refresh", "Error Preview Refresh", 1, default_value=([0]), min=0, max=10, min_is_strict=False, max_is_strict=False, look=hou.parmLook.Regular, naming_scheme=hou.parmNamingScheme.Base1, menu_items=([]), menu_labels=([]), icon_names=([]), item_generator_script="", item_generator_script_language=hou.scriptLanguage.Python, menu_type=hou.menuType.Normal, menu_use_token=False)
+hou_parm_template2.hide(True)
+hou_parm_template.addParmTemplate(hou_parm_template2)
+hou_parm_template_group.append(hou_parm_template)
+# Code for parameter template
+hou_parm_template = hou.FolderParmTemplate("v3budget_controls", "Extra Bone Budget", folder_type=hou.folderType.Simple, default_value=0, ends_tab_group=False)
+hou_parm_template.setTags({"group_type": "simple"})
+# Code for parameter template
+hou_parm_template2 = hou.IntParmTemplate("v3maxextra", "Maximum Extra Bones", 1, default_value=([20]), min=0, max=200, min_is_strict=True, max_is_strict=False, look=hou.parmLook.Regular, naming_scheme=hou.parmNamingScheme.Base1, menu_items=([]), menu_labels=([]), icon_names=([]), item_generator_script="", item_generator_script_language=hou.scriptLanguage.Python, menu_type=hou.menuType.Normal, menu_use_token=False)
+hou_parm_template.addParmTemplate(hou_parm_template2)
+# Code for parameter template
+hou_parm_template2 = hou.FloatParmTemplate("v3gainpercent", "Minimum Squared-Error Reduction (%)", 1, default_value=([0.1]), min=0, max=100, min_is_strict=True, max_is_strict=True, look=hou.parmLook.Regular, naming_scheme=hou.parmNamingScheme.Base1)
+hou_parm_template.addParmTemplate(hou_parm_template2)
+# Code for parameter template
+hou_parm_template2 = hou.IntParmTemplate("v3rankpoints", "Ranking Sample Vertices", 1, default_value=([512]), min=32, max=5000, min_is_strict=True, max_is_strict=False, look=hou.parmLook.Regular, naming_scheme=hou.parmNamingScheme.Base1, menu_items=([]), menu_labels=([]), icon_names=([]), item_generator_script="", item_generator_script_language=hou.scriptLanguage.Python, menu_type=hou.menuType.Normal, menu_use_token=False)
+hou_parm_template.addParmTemplate(hou_parm_template2)
+# Code for parameter template
+hou_parm_template2 = hou.ButtonParmTemplate("v3budget_update", "Update Best Placement / Preview Solve")
+hou_parm_template2.setScriptCallback("\nimport hou, types, hashlib\nowner = kwargs['node']\nsource = owner.userData(\"v2b_core\")\nkey = \"_v2b_\" + hashlib.sha256(source.encode()).hexdigest()[:16]\nmodule = getattr(hou.session, key, None)\nif module is None:\n    module = types.ModuleType(key)\n    exec(compile(source, \"<v2b embedded solver>\", \"exec\"), module.__dict__)\n    setattr(hou.session, key, module)\n\nmodule.v3max_update(owner)")
+hou_parm_template2.setScriptCallbackLanguage(hou.scriptLanguage.Python)
+hou_parm_template2.setTags({"script_callback": "\nimport hou, types, hashlib\nowner = kwargs['node']\nsource = owner.userData(\"v2b_core\")\nkey = \"_v2b_\" + hashlib.sha256(source.encode()).hexdigest()[:16]\nmodule = getattr(hou.session, key, None)\nif module is None:\n    module = types.ModuleType(key)\n    exec(compile(source, \"<v2b embedded solver>\", \"exec\"), module.__dict__)\n    setattr(hou.session, key, module)\n\nmodule.v3max_update(owner)", "script_callback_language": "python"})
+hou_parm_template.addParmTemplate(hou_parm_template2)
+# Code for parameter template
+hou_parm_template2 = hou.StringParmTemplate("v3budgetreport", "Selected Bone Count", 1, default_value=(["Not evaluated."]), naming_scheme=hou.parmNamingScheme.Base1, string_type=hou.stringParmType.Regular, menu_items=([]), menu_labels=([]), icon_names=([]), item_generator_script="", item_generator_script_language=hou.scriptLanguage.Python, menu_type=hou.menuType.Normal)
+hou_parm_template.addParmTemplate(hou_parm_template2)
+# Code for parameter template
+hou_parm_template2 = hou.LabelParmTemplate("v3budget_help", "Manual bones count toward the limit. Labs automatic bones are candidates.", column_labels=([""]))
+hou_parm_template.addParmTemplate(hou_parm_template2)
+# Code for parameter template
+hou_parm_template2 = hou.IntParmTemplate("v3layoutrefresh", "Selected Layout Refresh", 1, default_value=([0]), min=0, max=10, min_is_strict=False, max_is_strict=False, look=hou.parmLook.Regular, naming_scheme=hou.parmNamingScheme.Base1, menu_items=([]), menu_labels=([]), icon_names=([]), item_generator_script="", item_generator_script_language=hou.scriptLanguage.Python, menu_type=hou.menuType.Normal, menu_use_token=False)
+hou_parm_template2.hide(True)
+hou_parm_template.addParmTemplate(hou_parm_template2)
+hou_parm_template_group.append(hou_parm_template)
+
+
+=== LABS INTERFACE ===
+
+hou_parm_template_group = hou.ParmTemplateGroup()
+# Code for parameter template
+hou_parm_template = hou.StringParmTemplate("sStaticGroup", "Static Primitives", 1, default_value=([""]), naming_scheme=hou.parmNamingScheme.Base1, string_type=hou.stringParmType.Regular, menu_items=([]), menu_labels=([]), icon_names=([]), item_generator_script="opmenu -l split1 group", item_generator_script_language=hou.scriptLanguage.Hscript, menu_type=hou.menuType.StringToggle)
+hou_parm_template_group.append(hou_parm_template)
+# Code for parameter template
+hou_parm_template = hou.ToggleParmTemplate("bUseMeshConnectivity", "Use Name Attribute for Weighting", default_value=False)
+hou_parm_template.setScriptCallbackLanguage(hou.scriptLanguage.Python)
+hou_parm_template.setTags({"script_callback_language": "python"})
+hou_parm_template_group.append(hou_parm_template)
+# Code for parameter template
+hou_parm_template = hou.ToggleParmTemplate("viserror", "Visualize Error", default_value=False)
+hou_parm_template.setScriptCallbackLanguage(hou.scriptLanguage.Python)
+hou_parm_template.setTags({"script_callback_language": "python"})
+hou_parm_template_group.append(hou_parm_template)
+# Code for parameter template
+hou_parm_template = hou.FolderParmTemplate("fd_errorvis", "Error Visualisation", folder_type=hou.folderType.Collapsible, default_value=0, ends_tab_group=False)
+hou_parm_template.setTags({"group_type": "collapsible"})
+# Code for parameter template
+hou_parm_template2 = hou.MenuParmTemplate("lErrorMethod", "Error Method", menu_items=(["0","1"]), menu_labels=(["Accumulated","Maximum"]), default_value=0, icon_names=([]), item_generator_script="", item_generator_script_language=hou.scriptLanguage.Python, menu_type=hou.menuType.Normal, menu_use_token=False, is_button_strip=False, strip_uses_icons=False)
+hou_parm_template.addParmTemplate(hou_parm_template2)
+# Code for parameter template
+hou_parm_template2 = hou.FloatParmTemplate("fAccErr", "Accumulate E Tolerance", 1, default_value=([1]), min=0, max=10, min_is_strict=True, max_is_strict=False, look=hou.parmLook.Regular, naming_scheme=hou.parmNamingScheme.Base1)
+hou_parm_template2.setConditional(hou.parmCondType.DisableWhen, "{ lErrorMethod == 1 }")
+hou_parm_template.addParmTemplate(hou_parm_template2)
+# Code for parameter template
+hou_parm_template2 = hou.FloatParmTemplate("fMaxErr", "Max E Tolerance", 1, default_value=([0.1]), min=0, max=1, min_is_strict=True, max_is_strict=False, look=hou.parmLook.Regular, naming_scheme=hou.parmNamingScheme.Base1)
+hou_parm_template2.setConditional(hou.parmCondType.DisableWhen, "{ lErrorMethod == 0 }")
+hou_parm_template.addParmTemplate(hou_parm_template2)
+# Code for parameter template
+hou_parm_template2 = hou.FloatParmTemplate("fBias", "Bias", 1, default_value=([0.75]), min=0.1, max=0.9, min_is_strict=True, max_is_strict=True, look=hou.parmLook.Regular, naming_scheme=hou.parmNamingScheme.Base1)
+hou_parm_template.addParmTemplate(hou_parm_template2)
+hou_parm_template_group.append(hou_parm_template)
+# Code for parameter template
+hou_parm_template = hou.FolderParmTemplate("fd_conversionsettings", "Conversion Settings", folder_type=hou.folderType.Simple, default_value=0, ends_tab_group=False)
+hou_parm_template.setTags({"group_type": "simple"})
+# Code for parameter template
+hou_parm_template2 = hou.IntParmTemplate("i2FrameRange", "Frame Range", 2, default_value=([0, 0]), default_expression=(["$RFSTART","$RFEND"]), default_expression_language=([hou.scriptLanguage.Hscript,hou.scriptLanguage.Hscript]), min=-1, max=1, min_is_strict=False, max_is_strict=False, look=hou.parmLook.Regular, naming_scheme=hou.parmNamingScheme.XYZW, menu_items=([]), menu_labels=([]), icon_names=([]), item_generator_script="", item_generator_script_language=hou.scriptLanguage.Python, menu_type=hou.menuType.Normal, menu_use_token=False)
+hou_parm_template.addParmTemplate(hou_parm_template2)
+# Code for parameter template
+hou_parm_template2 = hou.MenuParmTemplate("lCaptureMethod", "Capturing Method", menu_items=(["0","1"]), menu_labels=(["Biharmonic Capture","Proximity Capture"]), default_value=0, icon_names=([]), item_generator_script="", item_generator_script_language=hou.scriptLanguage.Python, menu_type=hou.menuType.Normal, menu_use_token=False, is_button_strip=False, strip_uses_icons=False)
+hou_parm_template2.setJoinWithNext(True)
+hou_parm_template.addParmTemplate(hou_parm_template2)
+# Code for parameter template
+hou_parm_template2 = hou.IntParmTemplate("iCaptureFrame", "Capture Frame", 1, default_value=([0]), default_expression=(["ch(i2FrameRangex)"]), default_expression_language=([hou.scriptLanguage.Hscript]), min=1, max=240, min_is_strict=True, max_is_strict=False, look=hou.parmLook.Regular, naming_scheme=hou.parmNamingScheme.Base1, menu_items=([]), menu_labels=([]), icon_names=([]), item_generator_script="", item_generator_script_language=hou.scriptLanguage.Python, menu_type=hou.menuType.Normal, menu_use_token=False)
+hou_parm_template.addParmTemplate(hou_parm_template2)
+# Code for parameter template
+hou_parm_template2 = hou.IntParmTemplate("iBoneInfluences", "Max Bone Influences", 1, default_value=([4]), min=1, max=30, min_is_strict=False, max_is_strict=False, look=hou.parmLook.Regular, naming_scheme=hou.parmNamingScheme.Base1, menu_items=([]), menu_labels=([]), icon_names=([]), item_generator_script="", item_generator_script_language=hou.scriptLanguage.Python, menu_type=hou.menuType.Normal, menu_use_token=False)
+hou_parm_template2.setConditional(hou.parmCondType.DisableWhen, "{ lCaptureMethod == 0 }")
+hou_parm_template.addParmTemplate(hou_parm_template2)
+# Code for parameter template
+hou_parm_template2 = hou.SeparatorParmTemplate("sepparm4")
+hou_parm_template.addParmTemplate(hou_parm_template2)
+# Code for parameter template
+hou_parm_template2 = hou.FolderParmTemplate("fd_boneplacementcontrol", "Bone Placement Control", folder_type=hou.folderType.Simple, default_value=0, ends_tab_group=False)
+hou_parm_template2.setTags({"group_type": "simple"})
+# Code for parameter template
+hou_parm_template3 = hou.MenuParmTemplate("boneplacementmode", "Mode", menu_items=(["0","1"]), menu_labels=(["Uniform Placement","Adaptive Placement"]), default_value=0, icon_names=([]), item_generator_script="", item_generator_script_language=hou.scriptLanguage.Python, menu_type=hou.menuType.Normal, menu_use_token=False, is_button_strip=False, strip_uses_icons=False)
+hou_parm_template3.setJoinWithNext(True)
+hou_parm_template3.setScriptCallbackLanguage(hou.scriptLanguage.Python)
+hou_parm_template3.setTags({"script_callback_language": "python"})
+hou_parm_template2.addParmTemplate(hou_parm_template3)
+# Code for parameter template
+hou_parm_template3 = hou.MenuParmTemplate("lMethod", "Method", menu_items=(["1","0","2"]), menu_labels=(["Area Deformation Based","Curvature Based","Velocity Based"]), default_value=0, icon_names=([]), item_generator_script="", item_generator_script_language=hou.scriptLanguage.Python, menu_type=hou.menuType.Normal, menu_use_token=False, is_button_strip=False, strip_uses_icons=False)
+hou_parm_template3.setConditional(hou.parmCondType.DisableWhen, "{ boneplacementmode == 0 }")
+hou_parm_template2.addParmTemplate(hou_parm_template3)
+# Code for parameter template
+hou_parm_template3 = hou.FloatParmTemplate("scale", "Guide Scale", 1, default_value=([0.1]), min=0, max=0.5, min_is_strict=False, max_is_strict=False, look=hou.parmLook.Regular, naming_scheme=hou.parmNamingScheme.Base1)
+hou_parm_template3.setScriptCallbackLanguage(hou.scriptLanguage.Python)
+hou_parm_template3.setTags({"autoscope": "0000000000000000", "script_callback_language": "python"})
+hou_parm_template2.addParmTemplate(hou_parm_template3)
+# Code for parameter template
+hou_parm_template3 = hou.FolderParmTemplate("fd_primarybones", "Primary Bones", folder_type=hou.folderType.Simple, default_value=0, ends_tab_group=False)
+hou_parm_template3.setTags({"group_type": "simple"})
+# Code for parameter template
+hou_parm_template4 = hou.IntParmTemplate("iUnifBones", "Number of Bones", 1, default_value=([100]), min=1, max=1000, min_is_strict=False, max_is_strict=False, look=hou.parmLook.Regular, naming_scheme=hou.parmNamingScheme.Base1, menu_items=([]), menu_labels=([]), icon_names=([]), item_generator_script="", item_generator_script_language=hou.scriptLanguage.Python, menu_type=hou.menuType.Normal, menu_use_token=False)
+hou_parm_template4.setTags({"autoscope": "0000000000000000"})
+hou_parm_template3.addParmTemplate(hou_parm_template4)
+# Code for parameter template
+hou_parm_template4 = hou.FloatParmTemplate("fUnifSeed", "Seed", 1, default_value=([42]), min=0, max=100, min_is_strict=False, max_is_strict=False, look=hou.parmLook.Regular, naming_scheme=hou.parmNamingScheme.Base1)
+hou_parm_template4.setTags({"autoscope": "0000000000000000"})
+hou_parm_template3.addParmTemplate(hou_parm_template4)
+# Code for parameter template
+hou_parm_template4 = hou.FloatParmTemplate("fUnifInfl", "Influence Radius", 1, default_value=([0.1]), min=0, max=1, min_is_strict=True, max_is_strict=False, look=hou.parmLook.Regular, naming_scheme=hou.parmNamingScheme.Base1)
+hou_parm_template4.hide(True)
+hou_parm_template4.setTags({"autoscope": "0000000000000000"})
+hou_parm_template3.addParmTemplate(hou_parm_template4)
+hou_parm_template2.addParmTemplate(hou_parm_template3)
+# Code for parameter template
+hou_parm_template3 = hou.FolderParmTemplate("fd_secondarybones", "Secondary Bones", folder_type=hou.folderType.Simple, default_value=0, ends_tab_group=False)
+hou_parm_template3.setConditional(hou.parmCondType.DisableWhen, "{ boneplacementmode == 0 }")
+hou_parm_template3.setTags({"group_type": "simple"})
+# Code for parameter template
+hou_parm_template4 = hou.FloatParmTemplate("fSecondaryBones", "Number of Bones Scalar", 1, default_value=([0]), min=0, max=1, min_is_strict=True, max_is_strict=True, look=hou.parmLook.Regular, naming_scheme=hou.parmNamingScheme.Base1)
+hou_parm_template4.setTags({"autoscope": "0000000000000000"})
+hou_parm_template3.addParmTemplate(hou_parm_template4)
+# Code for parameter template
+hou_parm_template4 = hou.FloatParmTemplate("fSecondarySeed", "Seed", 1, default_value=([3.1415]), min=0, max=10, min_is_strict=False, max_is_strict=False, look=hou.parmLook.Regular, naming_scheme=hou.parmNamingScheme.Base1)
+hou_parm_template4.setTags({"autoscope": "0000000000000000"})
+hou_parm_template3.addParmTemplate(hou_parm_template4)
+# Code for parameter template
+hou_parm_template4 = hou.FloatParmTemplate("fSecondaryInfl", "Influence Radius", 1, default_value=([0.1]), min=0, max=1, min_is_strict=True, max_is_strict=False, look=hou.parmLook.Regular, naming_scheme=hou.parmNamingScheme.Base1)
+hou_parm_template4.hide(True)
+hou_parm_template4.setTags({"autoscope": "0000000000000000"})
+hou_parm_template3.addParmTemplate(hou_parm_template4)
+hou_parm_template2.addParmTemplate(hou_parm_template3)
+# Code for parameter template
+hou_parm_template3 = hou.FolderParmTemplate("fd_inputbones", "Input Bones", folder_type=hou.folderType.Simple, default_value=0, ends_tab_group=False)
+hou_parm_template3.setTags({"group_type": "simple"})
+# Code for parameter template
+hou_parm_template4 = hou.ToggleParmTemplate("bUseInputBones", "Use Input Bones", default_value=False)
+hou_parm_template3.addParmTemplate(hou_parm_template4)
+# Code for parameter template
+hou_parm_template4 = hou.FloatParmTemplate("fInputInfl", "Influence Radius", 1, default_value=([0.1]), min=0, max=1, min_is_strict=True, max_is_strict=False, look=hou.parmLook.Regular, naming_scheme=hou.parmNamingScheme.Base1)
+hou_parm_template4.hide(True)
+hou_parm_template3.addParmTemplate(hou_parm_template4)
+hou_parm_template2.addParmTemplate(hou_parm_template3)
+# Code for parameter template
+hou_parm_template3 = hou.FolderParmTemplate("fd_drawnbones", "Drawn Bones", folder_type=hou.folderType.Simple, default_value=0, ends_tab_group=False)
+hou_parm_template3.setTags({"group_type": "simple"})
+# Code for parameter template
+hou_parm_template4 = hou.FloatParmTemplate("fDrawnInfl", "Influence Radius", 1, default_value=([0.1]), min=0, max=1, min_is_strict=True, max_is_strict=False, look=hou.parmLook.Regular, naming_scheme=hou.parmNamingScheme.Base1)
+hou_parm_template4.hide(True)
+hou_parm_template4.setTags({"autoscope": "0000000000000000"})
+hou_parm_template3.addParmTemplate(hou_parm_template4)
+# Code for parameter template
+hou_parm_template4 = hou.MenuParmTemplate("stroke_projtype", "Projection", menu_items=(["xy","yz","zx","screen","geometry"]), menu_labels=(["XY Plane","YZ Plane","ZX Plane","Screen Plane","Geometry"]), default_value=4, icon_names=([]), item_generator_script="", item_generator_script_language=hou.scriptLanguage.Python, menu_type=hou.menuType.Normal, menu_use_token=False, is_button_strip=False, strip_uses_icons=False)
+hou_parm_template4.hide(True)
+hou_parm_template4.setTags({"autoscope": "0000000000000000"})
+hou_parm_template3.addParmTemplate(hou_parm_template4)
+# Code for parameter template
+hou_parm_template4 = hou.FolderParmTemplate("stroke_numstrokes", "Number of Strokes", folder_type=hou.folderType.TabbedMultiparmBlock, default_value=0, ends_tab_group=False)
+hou_parm_template4.setTags({"autoscope": "0000000000000000", "multistartoffset": "1"})
+# Code for parameter template
+hou_parm_template5 = hou.ToggleParmTemplate("stroke#_enable", "Enable Stroke", default_value=True)
+hou_parm_template4.addParmTemplate(hou_parm_template5)
+# Code for parameter template
+hou_parm_template5 = hou.FloatParmTemplate("stroke#_radius", "Radius", 1, default_value=([0.1]), min=0, max=1, min_is_strict=True, max_is_strict=False, look=hou.parmLook.Regular, naming_scheme=hou.parmNamingScheme.Base1)
+hou_parm_template5.hide(True)
+hou_parm_template4.addParmTemplate(hou_parm_template5)
+# Code for parameter template
+hou_parm_template5 = hou.IntParmTemplate("stroke#_tool", "Tool", 1, default_value=([0]), min=0, max=10, min_is_strict=False, max_is_strict=False, look=hou.parmLook.Regular, naming_scheme=hou.parmNamingScheme.Base1, menu_items=([]), menu_labels=([]), icon_names=([]), item_generator_script="", item_generator_script_language=hou.scriptLanguage.Python, menu_type=hou.menuType.Normal, menu_use_token=False)
+hou_parm_template5.hide(True)
+hou_parm_template4.addParmTemplate(hou_parm_template5)
+# Code for parameter template
+hou_parm_template5 = hou.FloatParmTemplate("stroke#_color", "Color", 3, default_value=([1, 1, 1]), min=0, max=1, min_is_strict=False, max_is_strict=False, look=hou.parmLook.ColorSquare, naming_scheme=hou.parmNamingScheme.RGBA)
+hou_parm_template5.hide(True)
+hou_parm_template4.addParmTemplate(hou_parm_template5)
+# Code for parameter template
+hou_parm_template5 = hou.FloatParmTemplate("stroke#_opacity", "Opacity", 1, default_value=([1]), min=0, max=10, min_is_strict=False, max_is_strict=False, look=hou.parmLook.Regular, naming_scheme=hou.parmNamingScheme.Base1)
+hou_parm_template5.hide(True)
+hou_parm_template4.addParmTemplate(hou_parm_template5)
+# Code for parameter template
+hou_parm_template5 = hou.IntParmTemplate("stroke#_projtype", "Projection", 1, default_value=([0]), min=0, max=10, min_is_strict=False, max_is_strict=False, look=hou.parmLook.Regular, naming_scheme=hou.parmNamingScheme.Base1, menu_items=([]), menu_labels=([]), icon_names=([]), item_generator_script="", item_generator_script_language=hou.scriptLanguage.Python, menu_type=hou.menuType.Normal, menu_use_token=False)
+hou_parm_template5.hide(True)
+hou_parm_template4.addParmTemplate(hou_parm_template5)
+# Code for parameter template
+hou_parm_template5 = hou.FloatParmTemplate("stroke#_projcenter", "Projection Center", 3, default_value=([0, 0, 0]), min=-1, max=1, min_is_strict=False, max_is_strict=False, look=hou.parmLook.Regular, naming_scheme=hou.parmNamingScheme.XYZW)
+hou_parm_template5.hide(True)
+hou_parm_template4.addParmTemplate(hou_parm_template5)
+# Code for parameter template
+hou_parm_template5 = hou.FloatParmTemplate("stroke#_projdir", "Projection Direction", 3, default_value=([0, 0, 0]), min=-1, max=1, min_is_strict=False, max_is_strict=False, look=hou.parmLook.Regular, naming_scheme=hou.parmNamingScheme.XYZW)
+hou_parm_template5.hide(True)
+hou_parm_template4.addParmTemplate(hou_parm_template5)
+# Code for parameter template
+hou_parm_template5 = hou.StringParmTemplate("stroke#_data", "Raw Data", 1, default_value=(["0"]), naming_scheme=hou.parmNamingScheme.Base1, string_type=hou.stringParmType.Regular, menu_items=([]), menu_labels=([]), icon_names=([]), item_generator_script="", item_generator_script_language=hou.scriptLanguage.Python, menu_type=hou.menuType.Normal)
+hou_parm_template5.hide(True)
+hou_parm_template4.addParmTemplate(hou_parm_template5)
+hou_parm_template3.addParmTemplate(hou_parm_template4)
+hou_parm_template2.addParmTemplate(hou_parm_template3)
+hou_parm_template.addParmTemplate(hou_parm_template2)
+hou_parm_template_group.append(hou_parm_template)
+# Code for parameter template
+hou_parm_template = hou.ToggleParmTemplate("parm7", "I'm a Toggle that doesnt do anything YET", default_value=False)
+hou_parm_template.hide(True)
+hou_parm_template_group.append(hou_parm_template)
+# Code for parameter template
+hou_parm_template = hou.FolderParmTemplate("transformations", "Transformations", folder_type=hou.folderType.MultiparmBlock, default_value=0, ends_tab_group=False)
+hou_parm_template.setTags({"multistartoffset": "0"})
+# Code for parameter template
+hou_parm_template2 = hou.ToggleParmTemplate("enable#", "Enable", default_value=True)
+hou_parm_template2.hideLabel(True)
+hou_parm_template2.setJoinWithNext(True)
+hou_parm_template.addParmTemplate(hou_parm_template2)
+# Code for parameter template
+hou_parm_template2 = hou.StringParmTemplate("group#", "Group", 1, default_value=(["!*"]), naming_scheme=hou.parmNamingScheme.Base1, string_type=hou.stringParmType.Regular, menu_items=([]), menu_labels=([]), icon_names=([]), item_generator_script="", item_generator_script_language=hou.scriptLanguage.Python, menu_type=hou.menuType.Normal)
+hou_parm_template2.setConditional(hou.parmCondType.DisableWhen, "{ enable# == 0 }")
+hou_parm_template2.setScriptCallbackLanguage(hou.scriptLanguage.Python)
+hou_parm_template2.setTags({"autoscope": "0000000000000000", "script_action": "import soputils\nsoputils.selectPointGroupParmByName(kwargs)\n", "script_action_help": "Select geometry from an available viewport.", "script_action_icon": "BUTTONS_reselect", "script_callback": "", "script_callback_language": "python"})
+hou_parm_template.addParmTemplate(hou_parm_template2)
+# Code for parameter template
+hou_parm_template2 = hou.MenuParmTemplate("mode#", "Mode", menu_items=(["pre","post","override","restpose"]), menu_labels=(["Pre-Multiply","Post-Multiply","Override","From Rest Pose"]), default_value=0, icon_names=([]), item_generator_script="", item_generator_script_language=hou.scriptLanguage.Python, menu_type=hou.menuType.Normal, menu_use_token=False, is_button_strip=False, strip_uses_icons=False)
+hou_parm_template2.setConditional(hou.parmCondType.DisableWhen, "{ enable# == 0 }")
+hou_parm_template2.setJoinWithNext(True)
+hou_parm_template.addParmTemplate(hou_parm_template2)
+# Code for parameter template
+hou_parm_template2 = hou.ButtonParmTemplate("bake#", "Bake From Input")
+hou_parm_template2.setConditional(hou.parmCondType.DisableWhen, "{ enable# == 0 }")
+hou_parm_template2.setConditional(hou.parmCondType.HideWhen, "{ mode# != override }")
+hou_parm_template2.setScriptCallback("hou.phm().bakeKeyframes(kwargs)")
+hou_parm_template2.setScriptCallbackLanguage(hou.scriptLanguage.Python)
+hou_parm_template2.setTags({"script_callback": "hou.phm().bakeKeyframes(kwargs)", "script_callback_language": "python"})
+hou_parm_template.addParmTemplate(hou_parm_template2)
+# Code for parameter template
+hou_parm_template2 = hou.MenuParmTemplate("xOrd#", "Transform Order", menu_items=(["srt","str","rst","rts","tsr","trs"]), menu_labels=(["Scale Rot Trans","Scale Trans Rot","Rot Scale Trans","Rot Trans Scale","Trans Scale Rot","Trans Rot Scale"]), default_value=0, icon_names=([]), item_generator_script="", item_generator_script_language=hou.scriptLanguage.Python, menu_type=hou.menuType.Normal, menu_use_token=False, is_button_strip=False, strip_uses_icons=False)
+hou_parm_template2.setJoinWithNext(True)
+hou_parm_template2.setTags({"autoscope": "0000000000000000"})
+hou_parm_template.addParmTemplate(hou_parm_template2)
+# Code for parameter template
+hou_parm_template2 = hou.MenuParmTemplate("rOrd#", "Rotate Order", menu_items=(["xyz","xzy","yxz","yzx","zxy","zyx"]), menu_labels=(["Rx Ry Rz","Rx Rz Ry","Ry Rx Rz","Ry Rz Rx","Rz Rx Ry","Rz Ry Rx"]), default_value=0, icon_names=([]), item_generator_script="", item_generator_script_language=hou.scriptLanguage.Python, menu_type=hou.menuType.Normal, menu_use_token=False, is_button_strip=False, strip_uses_icons=False)
+hou_parm_template2.setConditional(hou.parmCondType.DisableWhen, "{ enable# == 0 }")
+hou_parm_template2.hideLabel(True)
+hou_parm_template2.setTags({"autoscope": "0000000000000000"})
+hou_parm_template.addParmTemplate(hou_parm_template2)
+# Code for parameter template
+hou_parm_template2 = hou.FloatParmTemplate("t#", "Translate", 3, default_value=([0, 0, 0]), min=0, max=10, min_is_strict=False, max_is_strict=False, look=hou.parmLook.Regular, naming_scheme=hou.parmNamingScheme.XYZW)
+hou_parm_template2.setConditional(hou.parmCondType.DisableWhen, "{ enable# == 0 }")
+hou_parm_template2.setTags({"autoscope": "0000000000000000"})
+hou_parm_template.addParmTemplate(hou_parm_template2)
+# Code for parameter template
+hou_parm_template2 = hou.FloatParmTemplate("r#", "Rotate", 3, default_value=([0, 0, 0]), min=0, max=10, min_is_strict=False, max_is_strict=False, look=hou.parmLook.Regular, naming_scheme=hou.parmNamingScheme.XYZW)
+hou_parm_template2.setConditional(hou.parmCondType.DisableWhen, "{ enable# == 0 }")
+hou_parm_template2.setTags({"autoscope": "0000000000000000"})
+hou_parm_template.addParmTemplate(hou_parm_template2)
+# Code for parameter template
+hou_parm_template2 = hou.FloatParmTemplate("s#", "Scale", 3, default_value=([1, 1, 1]), min=0, max=10, min_is_strict=False, max_is_strict=False, look=hou.parmLook.Regular, naming_scheme=hou.parmNamingScheme.XYZW)
+hou_parm_template2.setConditional(hou.parmCondType.DisableWhen, "{ enable# == 0 }")
+hou_parm_template2.setTags({"autoscope": "0000000000000000"})
+hou_parm_template.addParmTemplate(hou_parm_template2)
+# Code for parameter template
+hou_parm_template2 = hou.FolderParmTemplate("fd_pivot#", "Pivot", folder_type=hou.folderType.Collapsible, default_value=0, ends_tab_group=False)
+hou_parm_template2.setConditional(hou.parmCondType.DisableWhen, "{ enable# == 0 }")
+hou_parm_template2.setTags({"group_type": "collapsible"})
+# Code for parameter template
+hou_parm_template3 = hou.FloatParmTemplate("p#", "Pivot Translate", 3, default_value=([0, 0, 0]), min=0, max=10, min_is_strict=False, max_is_strict=False, look=hou.parmLook.Regular, naming_scheme=hou.parmNamingScheme.XYZW)
+hou_parm_template3.setConditional(hou.parmCondType.DisableWhen, "{ enable# == 0 }")
+hou_parm_template3.setTags({"autoscope": "0000000000000000"})
+hou_parm_template2.addParmTemplate(hou_parm_template3)
+# Code for parameter template
+hou_parm_template3 = hou.FloatParmTemplate("pivot_r#", "Pivot Rotate", 3, default_value=([0, 0, 0]), min=0, max=10, min_is_strict=False, max_is_strict=False, look=hou.parmLook.Regular, naming_scheme=hou.parmNamingScheme.XYZW)
+hou_parm_template3.setConditional(hou.parmCondType.DisableWhen, "{ enable# == 0 }")
+hou_parm_template3.setTags({"autoscope": "0000000000000000"})
+hou_parm_template2.addParmTemplate(hou_parm_template3)
+hou_parm_template.addParmTemplate(hou_parm_template2)
+hou_parm_template_group.append(hou_parm_template)
