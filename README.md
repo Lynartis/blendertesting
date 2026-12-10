@@ -1,4 +1,353 @@
 // ============================================================
+// LIGHTNING VOLUME SYSTEM
+// ============================================================
+
+#define LIGHTNING_COUNT 20
+
+// Shared parameters (identical in both materials).
+float3 VolumeMinWS;
+float3 VolumeMaxWS;
+
+float CycleDuration = 1.5;
+float FlashDuration = 0.15;
+
+// Lightning material parameters.
+float3 LightningColor = float3(0.6, 0.8, 1.0);
+float LightningEmissive = 10.0;
+
+// Plane material parameters.
+float3 LightColor = float3(0.6, 0.8, 1.0);
+float LightIntensity = 5.0;
+float LightRadius = 300.0;
+float LightFalloff = 2.0;
+
+
+// ============================================================
+// SHARED RANDOM FUNCTIONS
+// ============================================================
+
+uint Hash(uint x)
+{
+    x ^= x >> 16;
+    x *= 0x7feb352du;
+    x ^= x >> 15;
+    x *= 0x846ca68bu;
+    x ^= x >> 16;
+
+    return x;
+}
+
+float Random01(uint Seed)
+{
+    return float(Hash(Seed) >> 8) / 16777216.0;
+}
+
+float3 Random3(uint Seed)
+{
+    return float3(
+        Random01(Seed + 13u),
+        Random01(Seed + 37u),
+        Random01(Seed + 71u)
+    );
+}
+
+
+// ============================================================
+// SHARED LIGHTNING STATE
+// ============================================================
+
+struct LightningState
+{
+    float3 PositionWS;
+    float Intensity;
+    float Active;
+};
+
+
+// ============================================================
+// SHARED LIGHTNING ANIMATION
+// Used by both materials.
+// ============================================================
+
+LightningState GetLightningState(
+    uint ElementID,
+    float Time)
+{
+    LightningState State;
+
+    State.PositionWS = float3(0, 0, 0);
+    State.Intensity = 0.0;
+    State.Active = 0.0;
+
+    // Deterministic element seed.
+    uint Seed = Hash(ElementID);
+
+    // Timing.
+    float Period = max(CycleDuration, 0.001);
+
+    float Duration = clamp(
+        FlashDuration,
+        0.0001,
+        Period * 0.95
+    );
+
+    // Independent time offset per element.
+    float TimeOffset = Random01(Seed) * Period;
+    float LocalTime = max(Time, 0.0) + TimeOffset;
+
+    // Current cycle and time inside that cycle.
+    float Cycle = floor(LocalTime / Period);
+    float CycleTime = frac(LocalTime / Period) * Period;
+
+    // Inactive lightning.
+    if (CycleTime >= Duration)
+        return State;
+
+    // New random seed for every activation.
+    uint CycleSeed = Hash(
+        Seed ^ Hash((uint)Cycle)
+    );
+
+    // Random position inside world-space volume.
+    State.PositionWS = lerp(
+        VolumeMinWS,
+        VolumeMaxWS,
+        Random3(CycleSeed)
+    );
+
+    // Normalized flash lifetime.
+    float T = CycleTime / Duration;
+
+    // Fast illumination and slower disappearance.
+    float FadeIn = smoothstep(0.0, 0.05, T);
+    float FadeOut = 1.0 - smoothstep(0.15, 1.0, T);
+
+    State.Intensity = FadeIn * FadeOut;
+    State.Active = 1.0;
+
+    return State;
+}
+
+
+// ============================================================
+// SHADER 01 - LIGHTNING MESH
+// ============================================================
+//
+// UV02.x = Pivot X
+// UV02.y = Pivot Y
+// UV03.x = Pivot Z
+// UV03.y = Element ID (0 to 19)
+//
+// ============================================================
+
+
+// ------------------------------------------------------------
+// LIGHTNING VERTEX FUNCTION (PRETRANSFORM)
+// ------------------------------------------------------------
+
+void LightningVertex(
+    inout float3 PositionOS,
+    float2 UV02,
+    float2 UV03,
+    float4x4 WorldToObject,
+    float Time,
+    out float Intensity)
+{
+    // Reconstruct individual element pivot.
+    float3 PivotOS = float3(UV02.xy, UV03.x);
+
+    // Read baked element ID.
+    uint ElementID = (uint)round(UV03.y);
+
+    // Get synchronized lightning state.
+    LightningState Lightning = GetLightningState(
+        ElementID,
+        Time
+    );
+
+    Intensity = Lightning.Intensity;
+
+    // When inactive, remain at original position.
+    if (Lightning.Active == 0.0)
+        return;
+
+    // Convert target world position into object space.
+    float3 TargetOS = mul(
+        WorldToObject,
+        float4(Lightning.PositionWS, 1.0)
+    ).xyz;
+
+    // Move the element by its individual pivot.
+    PositionOS += TargetOS - PivotOS;
+}
+
+
+// ------------------------------------------------------------
+// LIGHTNING PIXEL FUNCTION
+// ------------------------------------------------------------
+
+float3 LightningPixel(float Intensity)
+{
+    return LightningColor *
+           LightningEmissive *
+           Intensity;
+}
+
+
+// ============================================================
+// SHADER 02 - FAKE SPHERICAL LIGHTING PLANE
+// ============================================================
+
+
+// ------------------------------------------------------------
+// SPHERICAL LIGHT ATTENUATION
+// ------------------------------------------------------------
+
+float SphereLightAttenuation(
+    float3 PositionWS,
+    float3 LightPositionWS)
+{
+    float3 Delta = PositionWS - LightPositionWS;
+
+    float Radius = max(LightRadius, 0.001);
+
+    float DistanceSquared = dot(Delta, Delta);
+    float RadiusSquared = Radius * Radius;
+
+    // Early exit outside light volume.
+    if (DistanceSquared >= RadiusSquared)
+        return 0.0;
+
+    float Distance = sqrt(DistanceSquared);
+
+    // Normalized spherical attenuation.
+    float Attenuation = saturate(
+        1.0 - Distance / Radius
+    );
+
+    return pow(
+        Attenuation,
+        max(LightFalloff, 0.001)
+    );
+}
+
+
+// ------------------------------------------------------------
+// PLANE LIGHTING PIXEL FUNCTION
+// ------------------------------------------------------------
+
+float3 LightningPlanePixel(
+    float3 PositionWS,
+    float Time)
+{
+    float3 TotalLight = float3(0, 0, 0);
+
+    // Reconstruct all lightning elements.
+    [loop]
+    for (uint ID = 0; ID < LIGHTNING_COUNT; ID++)
+    {
+        // Exactly the same state as the lightning mesh.
+        LightningState Lightning = GetLightningState(
+            ID,
+            Time
+        );
+
+        // Skip inactive lights.
+        if (Lightning.Active == 0.0)
+            continue;
+
+        // Calculate spherical light attenuation.
+        float Attenuation = SphereLightAttenuation(
+            PositionWS,
+            Lightning.PositionWS
+        );
+
+        // Accumulate synchronized lighting.
+        TotalLight +=
+            LightColor *
+            LightIntensity *
+            Lightning.Intensity *
+            Attenuation;
+    }
+
+    return TotalLight;
+}
+
+
+// ============================================================
+// USAGE EXAMPLES
+// ============================================================
+
+
+// ------------------------------------------------------------
+// SHADER 01 - LIGHTNING MESH VERTEX SHADER
+// ------------------------------------------------------------
+
+/*
+
+float Intensity;
+
+LightningVertex(
+    PositionOS,
+    UV02,
+    UV03,
+    WorldToObject,
+    Time,
+    Intensity
+);
+
+// Pass intensity from vertex to pixel shader.
+Output.LightningIntensity = Intensity;
+
+*/
+
+
+// ------------------------------------------------------------
+// SHADER 01 - LIGHTNING MESH PIXEL SHADER
+// ------------------------------------------------------------
+
+/*
+
+float3 Emissive = LightningPixel(
+    Input.LightningIntensity
+);
+
+// Optional lightning texture.
+Emissive *= LightningTexture.Sample(
+    LinearSampler,
+    Input.UV
+).r;
+
+*/
+
+
+// ------------------------------------------------------------
+// SHADER 02 - PLANE PIXEL SHADER
+// ------------------------------------------------------------
+
+/*
+
+float3 Emissive = LightningPlanePixel(
+    PositionWS,
+    Time
+);
+
+*/
+
+
+
+
+
+
+
+m
+m
+
+
+m
+
+l
+l// ============================================================
 // PARAMETERS
 // ============================================================
 
