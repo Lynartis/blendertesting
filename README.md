@@ -1,3 +1,185 @@
+// ============================================================
+// PARAMETERS
+// ============================================================
+
+float3 VolumeMinWS;
+float3 VolumeMaxWS;
+
+float CycleDuration = 1.5;
+float FlashDuration = 0.15;
+
+float3 EmissiveColor = float3(0.6, 0.8, 1.0);
+float EmissiveIntensity = 10.0;
+
+
+// ============================================================
+// RANDOM FUNCTIONS
+// ============================================================
+
+uint Hash(uint x)
+{
+    x ^= x >> 16;
+    x *= 0x7feb352du;
+    x ^= x >> 15;
+    x *= 0x846ca68bu;
+    x ^= x >> 16;
+
+    return x;
+}
+
+float Random01(uint seed)
+{
+    return float(Hash(seed) >> 8) / 16777216.0;
+}
+
+float3 Random3(uint seed)
+{
+    return float3(
+        Random01(seed + 13u),
+        Random01(seed + 37u),
+        Random01(seed + 71u)
+    );
+}
+
+uint GetElementSeed(float3 pivot)
+{
+    uint3 bits = asuint(pivot);
+
+    return Hash(
+        Hash(bits.x) ^
+        Hash(bits.y + 31u) ^
+        Hash(bits.z + 73u)
+    );
+}
+
+
+// ============================================================
+// LIGHTNING ANIMATION
+// ============================================================
+
+void AnimateLightning(
+    inout float3 PositionOS,
+    float2 UV02,
+    float2 UV03,
+    float4x4 ObjectToWorld,
+    float4x4 WorldToObject,
+    float Time,
+    out float Intensity)
+{
+    Intensity = 0.0;
+
+    // Reconstruct baked element pivot.
+    float3 PivotOS = float3(UV02.xy, UV03.x);
+
+    // Unique deterministic seed per element.
+    uint Seed = GetElementSeed(PivotOS);
+
+    // Timing.
+    float Period = max(CycleDuration, 0.001);
+    float Duration = clamp(
+        FlashDuration,
+        0.0001,
+        Period * 0.95
+    );
+
+    // Desynchronize each element.
+    float TimeOffset = Random01(Seed) * Period;
+    float LocalTime = Time + TimeOffset;
+
+    // Current animation cycle.
+    float Cycle = floor(LocalTime / Period);
+    float CycleTime = frac(LocalTime / Period) * Period;
+
+    // Inactive: retain original position and zero intensity.
+    if (CycleTime >= Duration)
+        return;
+
+    // Generate a new seed every activation.
+    uint CycleSeed = Hash(
+        Seed ^ Hash((uint)Cycle)
+    );
+
+    // Generate random position inside world-space volume.
+    float3 TargetWS = lerp(
+        VolumeMinWS,
+        VolumeMaxWS,
+        Random3(CycleSeed)
+    );
+
+    // Transform target position into object space.
+    float3 TargetOS = mul(
+        WorldToObject,
+        float4(TargetWS, 1.0)
+    ).xyz;
+
+    // Translate element using its individual pivot.
+    PositionOS += TargetOS - PivotOS;
+
+    // Normalized flash lifetime.
+    float T = CycleTime / Duration;
+
+    // Fast illumination, slower disappearance.
+    float FadeIn = smoothstep(0.0, 0.05, T);
+    float FadeOut = 1.0 - smoothstep(0.15, 1.0, T);
+
+    Intensity = FadeIn * FadeOut;
+}
+
+
+// ============================================================
+// EMISSIVE
+// ============================================================
+
+float3 GetLightningEmissive(float Intensity)
+{
+    return EmissiveColor *
+           EmissiveIntensity *
+           Intensity;
+}
+
+
+// ============================================================
+// VERTEX SHADER USAGE
+// ============================================================
+
+// Inside your pretransform vertex shader:
+
+/*
+float LightningIntensity;
+
+AnimateLightning(
+    PositionOS,
+    UV02,
+    UV03,
+    ObjectToWorld,
+    WorldToObject,
+    Time,
+    LightningIntensity
+);
+
+Output.LightningIntensity = LightningIntensity;
+*/
+
+
+// ============================================================
+// PIXEL SHADER USAGE
+// ============================================================
+
+/*
+float3 Emissive = GetLightningEmissive(
+    Input.LightningIntensity
+);
+*/
+
+
+
+
+
+//--///--
+
+
+
+
 
 float GetWaterEndFogMask(
     float3 cameraWS,
