@@ -1,3 +1,22 @@
+float2 GetWorldUV(
+    float3 WorldPos,
+    float3 PointPos,
+    float3 CameraPos,
+    float Tiling)
+{
+    float3 Ray = WorldPos - CameraPos;
+
+    float T = (PointPos.z - CameraPos.z) / Ray.z;
+
+    float2 HitPos = CameraPos.xy + Ray.xy * T;
+
+    return (HitPos - PointPos.xy) * Tiling + 0.5;
+}
+
+
+
+
+
 // ============================================================
 // LIGHTNING VOLUME SYSTEM
 // ============================================================
