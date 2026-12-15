@@ -1,3 +1,113 @@
+float CycleDuration = 0.8;
+float FlashDuration = 0.2;
+
+int MinBurstCount = 1;
+int MaxBurstCount = 4;
+
+float MinFlashSpacing = 0.03;
+float MaxFlashSpacing = 0.12;
+
+float SilenceChance = 0.25;
+
+
+LightningState GetLightningState(
+    uint ElementID,
+    float Time)
+{
+    LightningState State;
+
+    State.PositionWS = float3(0, 0, 0);
+    State.Intensity = 0.0;
+    State.Active = 0.0;
+
+    uint Count = (uint)max(LightningCount, 0);
+
+    if (Count == 0 || ElementID >= Count)
+        return State;
+
+    float Period = max(CycleDuration, 0.001);
+    float Duration = clamp(FlashDuration, 0.0001, Period * 0.95);
+
+    // Shared storm cycle.
+    float GlobalTime = max(Time, 0.0);
+    uint Cycle = (uint)floor(GlobalTime / Period);
+    float CycleTime = frac(GlobalTime / Period) * Period;
+
+    uint Seed = Hash(Cycle + 12345u);
+
+    // Random silence between bursts.
+    if (Random01(Seed + 11u) < saturate(SilenceChance))
+        return State;
+
+    // Random number of flashes per burst.
+    uint MinCount = (uint)clamp(MinBurstCount, 1, (int)Count);
+    uint MaxCount = (uint)clamp(MaxBurstCount, (int)MinCount, (int)Count);
+
+    uint BurstCount = MinCount + (uint)(
+        Random01(Seed + 23u) * (MaxCount - MinCount + 1u)
+    );
+
+    // Select elements.
+    uint FirstElement = Hash(Seed + 37u) % Count;
+    uint BurstIndex = (ElementID + Count - FirstElement) % Count;
+
+    if (BurstIndex >= BurstCount)
+        return State;
+
+    // Random spacing between flashes.
+    float Spacing = lerp(
+        MinFlashSpacing,
+        MaxFlashSpacing,
+        Random01(Seed + 53u)
+    );
+
+    Spacing = clamp(
+        Spacing, 0.0,
+        (Period - Duration) / max((float)BurstCount - 1.0, 1.0)
+    );
+
+    // Random burst start.
+    float BurstDuration = (BurstCount - 1u) * Spacing + Duration;
+
+    float BurstStart = Random01(Seed + 71u) *
+                       max(Period - BurstDuration, 0.0);
+
+    float FlashTime = CycleTime - BurstStart - BurstIndex * Spacing;
+
+    if (FlashTime < 0.0 || FlashTime >= Duration)
+        return State;
+
+    // Random position.
+    uint ElementSeed = Hash(Seed ^ Hash(ElementID + 97u));
+
+    State.PositionWS = lerp(
+        VolumeMinWS,
+        VolumeMaxWS,
+        Random3(ElementSeed)
+    );
+
+    // Intensity.
+    float T = FlashTime / Duration;
+
+    State.Intensity =
+        smoothstep(0.0, 0.05, T) *
+        (1.0 - smoothstep(0.15, 1.0, T));
+
+    State.Active = 1.0;
+
+    return State;
+}
+
+
+
+
+
+lol
+
+
+
+
+
 float2 GetWorldUV(
     float3 WorldPos,
     float3 PointPos,
