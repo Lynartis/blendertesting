@@ -1,3 +1,90 @@
+fn splitByUVID obj keepOriginal:false =
+(
+    local channel = 3
+    local tolerance = 0.000001
+
+    local ids = #()
+    local faceGroups = #()
+    local newObjects = #()
+
+    if classof obj != Editable_Poly do
+        throw "Object must be an Editable Poly"
+
+    if not (polyop.getMapSupport obj channel) do
+        throw "UV Channel 3 does not exist"
+
+    -- Group faces by UV ID
+    for f = 1 to polyop.getNumFaces obj do
+    (
+        local mapFace = polyop.getMapFace obj channel f
+        local uv = polyop.getMapVert obj channel mapFace[1]
+        local id = uv.y
+
+        local groupIndex = 0
+
+        -- Find existing ID
+        for g = 1 to ids.count do
+        (
+            if abs(ids[g] - id) < tolerance do
+            (
+                groupIndex = g
+                exit
+            )
+        )
+
+        -- Create group if ID is new
+        if groupIndex == 0 do
+        (
+            append ids id
+            append faceGroups #{}
+            groupIndex = ids.count
+        )
+
+        faceGroups[groupIndex][f] = true
+    )
+
+    -- Get or create destination layer
+    local targetLayer = LayerManager.getLayerFromName "VegetationTemp"
+
+    if targetLayer == undefined do
+        targetLayer = LayerManager.newLayerFromName "VegetationTemp"
+
+    -- Detach one object per ID
+    for g = 1 to ids.count do
+    (
+        local newName = uniqueName (obj.name + "_ID_" + (ids[g] as string))
+
+        local success = polyop.detachFaces obj faceGroups[g] \
+            delete:false asNode:true name:newName
+
+        if not success do
+            throw "Failed to detach faces"
+
+        local newObj = getNodeByName newName
+
+        targetLayer.addNode newObj
+        append newObjects newObj
+    )
+
+    -- Remove original object
+    if not keepOriginal do delete obj
+
+    newObjects
+)
+
+
+
+
+
+
+
+
+kkkkkkkkkkkkkkkk
+
+
+
+
+
 float CycleDuration = 0.8;
 float FlashDuration = 0.2;
 
