@@ -1,3 +1,39 @@
+float stormPeriod = fPeriodCycle * 5.0;
+
+float cycle = floor(Time / stormPeriod);
+float stormTime = frac(Time / stormPeriod) * stormPeriod;
+
+float stormSeed = hash11(cycle + 17.3);
+float cycle_seed = hash11(seed + stormSeed * 37.1);
+
+// Random burst timing and length
+float burstStart = hash11(stormSeed + 3.1) * stormPeriod * 0.3;
+float burstLength = lerp(0.1, 0.5, hash11(stormSeed + 7.3)) * stormPeriod;
+
+// Random number of participating lightning elements
+float probability = lerp(0.15, 0.65, stormSeed);
+
+if (hash11(cycle_seed + 5.3) > probability)
+    return State;
+
+// Individual lightning timing inside the burst
+float flashStart = burstStart + hash11(cycle_seed + 9.1) * burstLength;
+
+float cycle_time = stormTime - flashStart;
+
+if (cycle_time < 0.0 || cycle_time > Duration * 1.1)
+    return State;
+
+float flash_life = cycle_time / Duration;
+
+
+
+
+ggggggffg
+
+
+
+
 fn splitByUVID obj keepOriginal:false =
 (
     local channel = 3
